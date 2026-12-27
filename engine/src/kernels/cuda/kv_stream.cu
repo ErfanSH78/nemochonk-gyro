@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/core/host_ranges.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -61,6 +62,20 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
         r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
         r.n = 2;
     }
+    return r;
+}
+
+Runs runs_of_kvarn(const KvHostPools& dst_slots, const KvHostPools& host, const QsaShapes& s) {
+    const int k_bits = host.kvarn_k_bits > 0 ? (int) host.kvarn_k_bits : 5;
+    const int v_bits = host.kvarn_v_bits > 0 ? (int) host.kvarn_v_bits : 5;
+    const int k_len = (int) kv_kvarn_block_code_bytes(s, k_bits);
+    const int v_len = (int) kv_kvarn_block_code_bytes(s, v_bits);
+    const int tm_len = (int) kv_kvarn_block_tok_meta_bytes(s);
+    Runs r{};
+    r.src[0] = host.k_kvarn;                       r.dst[0] = dst_slots.k_kvarn;                       r.len[0] = k_len;
+    r.src[1] = host.v_kvarn;                       r.dst[1] = dst_slots.v_kvarn;                       r.len[1] = v_len;
+    r.src[2] = (const uint8_t*) host.kvarn_tok_meta; r.dst[2] = (uint8_t*) dst_slots.kvarn_tok_meta; r.len[2] = tm_len;
+    r.n = 3;
     return r;
 }
 
@@ -668,8 +683,9 @@ void launch_copy_groups_fast(const KvCopyGroups& cg, unsigned copy_x, cudaStream
 
 }  // namespace
 
-uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
+uint64_t kv_block_bytes(const QsaShapes& s, int fmt, int kvarn_k_bits, int kvarn_v_bits) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
+    if (fmt == kKvKvarn) return kv_kvarn_block_bytes(s, kvarn_k_bits, kvarn_v_bits);
     if (fmt == kKvHybrid)
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
                rows * kv_q4_bytes_per_head((int) s.head_dim);
@@ -719,6 +735,28 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("copy");
 }
 
+void kv_stream_resolve_kvarn(const KvStreamMap& m, const KvHostPools& vram_slots, const KvHostPools& host,
+                             const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                             const QsaShapes& s, void* stream) {
+    if (n_q <= 0) return;
+    const Runs r = runs_of_kvarn(vram_slots, host, s);
+    for (int i = 0; i < r.n; ++i) {
+        if ((r.len[i] % 16) != 0) {
+            std::fprintf(stderr, "kv_stream_resolve_kvarn: run %d length %d must be a multiple of 16 bytes\n", i, r.len[i]);
+            std::exit(1);
+        }
+    }
+    if (m.n_slots < RT) {
+        std::fprintf(stderr, "kv_stream_resolve_kvarn: %lld slots is fewer than the resolve block (%d)\n",
+                     (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    check("resolve kvarn");
+    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, r);
+    check("copy kvarn");
+}
+
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream) {
     if (g.ng <= 0) return;
@@ -752,7 +790,19 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.ctl[i] = g.map[i].ctl;
         cg.miss_block[i] = g.map[i].miss_block;
         cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        if (g.fmt[i] == kKvKvarn) {
+            cg.runs[i] = runs_of_kvarn(g.vram_kvarn[i], g.host[i], s);
+            for (int a = 0; a < cg.runs[i].n; ++a) {
+                if ((cg.runs[i].len[a] % 16) != 0) {
+                    std::fprintf(stderr,
+                                 "kv_stream_resolve_groups: KVarN run %d length %d must be a multiple of 16 bytes\n",
+                                 a, cg.runs[i].len[a]);
+                    std::exit(1);
+                }
+            }
+        } else {
+            cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        }
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     if (kv_stream_fast_enabled()) {
@@ -817,6 +867,26 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
         if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
                                            (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
             check("unstage");
+}
+
+void kv_stage_from_host_kvarn(const KvHostPools& stage, const KvHostPools& host, int64_t n_blocks,
+                              const QsaShapes& s, void* stream) {
+    if (n_blocks <= 0) return;
+    const Runs r = runs_of_kvarn(stage, host, s);
+    for (int a = 0; a < r.n; ++a)
+        if (strata::core::copy_split_async(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]),
+                                           (cudaStream_t) stream) != cudaSuccess)
+            check("stage kvarn");
+}
+
+void kv_unstage_to_host_kvarn(const KvHostPools& stage, const KvHostPools& host, int64_t b0, int64_t b1,
+                              const QsaShapes& s, void* stream) {
+    if (b1 <= b0) return;
+    const Runs r = runs_of_kvarn(stage, host, s);
+    for (int a = 0; a < r.n; ++a)
+        if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
+                                           (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
+            check("unstage kvarn");
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {

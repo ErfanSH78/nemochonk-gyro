@@ -22,6 +22,8 @@
 
 namespace strata::kernels {
 
+struct KvarnAttnPool;
+
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
     const uint16_t* v_pool = nullptr;
@@ -37,6 +39,9 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    /// KVarN device descriptor (--kv kvarn5, kv_kvarn.hpp), placed after fp8 so positional initializers stay valid.
+    /// Single pointer keeps sizeof(QsaAttnPoolsRows) <= 2048 even at kWindowMaxT=16 with STRATA_KV_FP8 defined.
+    const KvarnAttnPool* kvarn = nullptr;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
@@ -91,6 +96,14 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  void* stream);
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream);
+/// Parity helpers (same contract as qsa_decode_attn_chunks_only): force plain (`daily_chunk = 0`) vs pre75 (`1`)
+/// for multi-slot (`slots` for `n_q <= 8`, `slots64` for `n_q > 8`) and `batch_rows`, independent of env vars.
+bool qsa_decode_attn_slots_parity(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+                                  const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn,
+                                  int64_t n_q, int daily_chunk, void* stream);
+void qsa_decode_attn_batch_rows_parity(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids,
+                                       const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                       float* attn, int64_t n_q, int daily_chunk, void* stream);
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,

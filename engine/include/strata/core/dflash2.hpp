@@ -171,6 +171,18 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    /// STRATA_BATCH_DF2_SHARED_HEAD=1: the slot drafters' head rows go through one read of the head (Dflash2SharedHead).  share_head_buffers points this
+    /// drafter's head activations and logits at its slice of the shared buffers (after clone_bind, before prepare); draft_launch_front queues the round up to
+    /// the head's input and records front_event(); draft_launch_tail waits for `head_done` and queues the top-k and the selector; draft_finish reads the picks.
+    bool share_head_buffers(uint8_t* xq, float* logits, std::string& err);
+    bool draft_launch_front(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    bool draft_launch_tail(cudaEvent_t head_done, std::string& err);
+    cudaEvent_t front_event() const { return ev_front_; }
+    bool split_ready() const { return shared_bufs_ && prof_ == nullptr; }
+    const void* head_weights() const { return head_w_; }
+    int head_type() const { return head_type_; }
+    static bool shared_head_env();
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -221,6 +233,8 @@ public:
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
     int64_t rounds = 0;
 
+    friend class Dflash2Batch;
+
 private:
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
@@ -230,8 +244,9 @@ private:
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int part = 0);   ///< part 0 whole round, 1 up to the head's input, 2 after the head
+    bool capture(int n, const float* taps, std::string& err, int part = 0);
+    bool draft_launch_impl(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool front, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
     cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
@@ -311,6 +326,10 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_a_[kRows + 1] = {};   ///< shared head: the front graphs (by n_new, as exec_)
+    cudaGraphExec_t exec_b_[2] = {};           ///< shared head: the tail graph (linear, tree)
+    cudaEvent_t ev_front_ = nullptr;
+    bool shared_bufs_ = false;                 ///< xq_ / logits_ are slices of a Dflash2SharedHead's buffers, not freed here
     cudaGraphExec_t exec_eagle_[5] = {};
     cudaGraphExec_t exec_2br_[5] = {};
     cudaGraphExec_t exec_2br_eagle_[5] = {};
@@ -423,6 +442,136 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+};
+
+/// STRATA_BATCH_DF2_SHARED_HEAD=1: the batch slots' drafters read the draft head once per window for all their rows (kDrafts rows a slot) instead of once each.
+class Dflash2SharedHead {
+public:
+    Dflash2SharedHead() = default;
+    Dflash2SharedHead(const Dflash2SharedHead&) = delete;
+    Dflash2SharedHead& operator=(const Dflash2SharedHead&) = delete;
+    ~Dflash2SharedHead();
+    /// after the slots' clone_bind, before their prepare; false (nothing shared) when the slots are on different cards or do not share one head
+    bool init(const std::vector<Dflash2Drafter*>& slots, std::string& err);
+    bool active() const { return xq_ != nullptr; }
+    /// the slots `launched` (indices into init's list) ran draft_launch_front: one head pass for their rows, then each one's draft_launch_tail
+    bool run(const std::vector<int>& launched, std::string& err);
+
+private:
+    std::vector<Dflash2Drafter*> slots_;
+    int device_ = -1;
+    const void* head_w_ = nullptr;
+    int head_type_ = -1;
+    int n_embd_ = 0;
+    int64_t n_dvocab_ = 0;
+    size_t xq_slot_ = 0;
+    uint8_t* xq_ = nullptr;
+    float* logits_ = nullptr;
+    cudaStream_t hs_ = nullptr;
+    cudaEvent_t ev_ = nullptr;
+};
+
+/// Batched DFlash2 drafter across N = 2, 4, or 8 slot drafters sharing the parent's weights and head.
+/// Runs one forward pass with one weight read for up to 16 columns per GEMM launch, one batched context K/V
+/// projection, one head call, and per-chat attention against each slot's own float KV ring (sm_75, causal mode).
+/// Each slot drafter's ring, tags, ring log, reset, begin_request, and context stay untouched.
+class Dflash2Batch {
+public:
+    static constexpr int kMaxChats = 8;
+
+    Dflash2Batch() = default;
+    ~Dflash2Batch();
+    Dflash2Batch(const Dflash2Batch&) = delete;
+    Dflash2Batch& operator=(const Dflash2Batch&) = delete;
+
+    /// Bind to `parent` and `slots` (size 2, 4, or 8, created with clone_alloc / clone_bind) for up to `max_drafts` (1..7) per chat.
+    bool init(const Dflash2Drafter& parent, const std::vector<Dflash2Drafter*>& slots, int max_drafts, std::string& err);
+
+    /// Run one batched draft round for the `n` participating slots `which[0..n-1]` (any non-empty subset of `slots`).
+    /// Writes `max_drafts` token ids per chat into `drafts[i * max_drafts + d]` and (if non-null) probabilities into `probs[i * max_drafts + d]`.
+    /// All device transfers and kernels run asynchronously on `stream` (or the internal stream if `stream == nullptr`).
+    bool draft(const int* which, int n, const float* const* taps, const int* n_new,
+               const int64_t* pos0, const int32_t* anchor, int32_t* drafts, float* probs,
+               std::string& err, cudaStream_t stream = nullptr);
+
+    int max_chats() const { return max_chats_; }
+    int max_drafts() const { return max_drafts_; }
+    int block_len() const { return block_len_; }
+    uint64_t vram_bytes() const { return vram_; }
+    cudaStream_t stream() const { return cs_; }
+
+private:
+    struct MetaBuf {
+        int32_t ctx_pos[kMaxChats * Dflash2Drafter::kRows];
+        int32_t ctx_chat[kMaxChats * Dflash2Drafter::kRows];
+        const float* ctx_row_ptrs[kMaxChats * Dflash2Drafter::kRows];
+        int32_t blk_pos[kMaxChats * Dflash2Drafter::kRows];
+        int32_t blk_tok[kMaxChats * Dflash2Drafter::kRows];
+        int32_t anchor_pos[kMaxChats];
+        int32_t anchor_tok[kMaxChats];
+        int32_t chat_epoch[kMaxChats];
+        float* kring_ptrs[Dflash2Drafter::kMaxLayers][kMaxChats];
+        float* vring_ptrs[Dflash2Drafter::kMaxLayers][kMaxChats];
+        int64_t* tag_ptrs[kMaxChats];
+    };
+
+    void release();
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs,
+              int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) const;
+
+    const Dflash2Drafter* parent_ = nullptr;
+    std::vector<Dflash2Drafter*> slots_;
+    int device_ = -1;
+    int max_chats_ = 0;
+    int max_drafts_ = 0;
+    int block_len_ = 0;
+    int max_blk_rows_ = 0;
+    int max_ctx_rows_ = 0;
+    int max_draft_rows_ = 0;
+    uint64_t vram_ = 0;
+    cudaStream_t cs_ = nullptr;
+
+    MetaBuf* h_meta_ = nullptr;
+    MetaBuf* d_meta_ = nullptr;
+    int32_t* h_out_tok_ = nullptr;
+    float* h_out_prob_ = nullptr;
+
+    // Context scratch
+    float* rt_ctx_ = nullptr;
+    uint8_t* xqc_ = nullptr;
+    float* xdc_ = nullptr;
+    float* fcy_ = nullptr;
+    float* kc_ = nullptr;
+    float* vc_ = nullptr;
+
+    // Block scratch
+    float* rt_blk_ = nullptr;
+    uint8_t* xqp_ = nullptr;
+    float* xdp_ = nullptr;
+    float* h_ = nullptr;
+    float* xn_ = nullptr;
+    float* dyn_ = nullptr;
+    float* q_ = nullptr;
+    float* qn_ = nullptr;
+    float* k_ = nullptr;
+    float* v_ = nullptr;
+    float* kblk_ = nullptr;
+    float* o_ = nullptr;
+    float* gate_ = nullptr;
+    float* up_ = nullptr;
+    float* part_ = nullptr;
+    float* fn_ = nullptr;
+
+    // Head and selector scratch
+    uint8_t* xq_head_ = nullptr;
+    uint8_t* xil_head_ = nullptr;
+    float* logits_ = nullptr;
+    uint32_t* topscratch_ = nullptr;
+    float* topval_ = nullptr;
+    int32_t* toptok_ = nullptr;
+    float* hsel_ = nullptr;
+    int32_t* out_tok_ = nullptr;
+    float* out_prob_ = nullptr;
 };
 
 }  // namespace strata::core

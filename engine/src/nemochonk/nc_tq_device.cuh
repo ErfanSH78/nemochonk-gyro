@@ -1055,6 +1055,143 @@ __device__ __forceinline__ void warp_dot_tq_mt_tex(const uint8_t* const (&w)[R],
         }
     }
 }
+
+// Multi-token (1..8 tokens/group) warp dot with TEX/SMEM split (decode once, reuse across up to 8 tokens).
+// Designed for R=2 (acc[2][8] = 16 accumulator registers, matching acc[4][4]) to keep Turing register
+// pressure low when group sizes exceed 4 tokens.
+template <int KB, int R, int TexN>
+__device__ __forceinline__ void warp_dot_tq_mt8_tex(const uint8_t* const (&w)[R],
+                                                    int K,
+                                                    const uint16_t* __restrict__ s16,
+                                                    cudaTextureObject_t tex16,
+                                                    const uint8_t* __restrict__ img,
+                                                    size_t cs,
+                                                    const int (&ids)[8],
+                                                    int cnt,
+                                                    int lane,
+                                                    float (&acc)[R][8]) {
+    static_assert(R > 0 && (R % 2) == 0, "warp_dot_tq_mt8_tex requires positive even R");
+    static_assert(TexN >= 0 && TexN <= 8, "warp_dot_tq_mt8_tex requires TexN in [0, 8]");
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int nblk      = K >> 7;
+    const int nblk_full = nblk & ~3;
+    const int rem       = nblk & 3;
+    const int b_lane    = lane >> 3;
+    const int l         = lane & 7;
+    const int prev_lane = (lane & ~7) | ((l + 7) & 7);
+
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nblk_full; b0 += 4) {
+        const int b      = b0 + b_lane;
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = w[r] + off;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, true, dw, st);
+
+        int w4[R][4];
+        tq_decode_w4_tex<R, TexN>(st, s16, tex16, w4);
+
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+                const uint8_t* xb = img + (size_t)ids[t] * cs;
+                const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int s = STRATA_DP4A(w4[r][0], qa.x, 0);
+                    s = STRATA_DP4A(w4[r][1], qa.y, s);
+                    s = STRATA_DP4A(w4[r][2], qa.z, s);
+                    s = STRATA_DP4A(w4[r][3], qa.w, s);
+                    acc[r][t] += (dw[r] * da) * (float)s;
+                }
+            }
+        }
+    }
+
+    if (rem == 2) {
+        const int b      = nblk_full + (b_lane & 1);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        int4  qa_rem[8] = {};
+        float da_rem[8] = {};
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+                const uint8_t* xb = img + (size_t)ids[t] * cs;
+                qa_rem[t] = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                da_rem[t] = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < R; p += 2) {
+            const uint8_t* blk1[1] = { ((b_lane < 2) ? w[p] : w[p + 1]) + (size_t)b * BLK_BYTES };
+            float dw1[1];
+            uint32_t st1[1][4];
+            tq_extract_st_rows<KB, 1>(blk1, l, prev_lane, true, dw1, st1);
+            int w4[1][4];
+            tq_decode_w4_tex<1, TexN>(st1, s16, tex16, w4);
+
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                    int i0 = STRATA_DP4A(w4[0][0], qa_rem[t].x, 0);
+                    i0 = STRATA_DP4A(w4[0][1], qa_rem[t].y, i0);
+                    i0 = STRATA_DP4A(w4[0][2], qa_rem[t].z, i0);
+                    i0 = STRATA_DP4A(w4[0][3], qa_rem[t].w, i0);
+                    const float s0 = dw1[0] * da_rem[t];
+                    const float s1 = __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+                    const int   i1 = __shfl_xor_sync(0xFFFFFFFFu, i0, 16);
+                    if (b_lane < 2) {
+                        acc[p + 0][t] += s0 * (float)i0;
+                        acc[p + 1][t] += s1 * (float)i1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (rem > 0) {
+        const int b = nblk_full + b_lane;
+        const bool active = (b < nblk);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = active ? (w[r] + off) : nullptr;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, active, dw, st);
+        if (active) {
+            int w4[R][4];
+            tq_decode_w4_tex<R, TexN>(st, s16, tex16, w4);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                    const uint8_t* xb = img + (size_t)ids[t] * cs;
+                    const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                    const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int s = STRATA_DP4A(w4[r][0], qa.x, 0);
+                        s = STRATA_DP4A(w4[r][1], qa.y, s);
+                        s = STRATA_DP4A(w4[r][2], qa.z, s);
+                        s = STRATA_DP4A(w4[r][3], qa.w, s);
+                        acc[r][t] += (dw[r] * da) * (float)s;
+                    }
+                }
+            }
+        }
+    }
+}
 #endif  // !defined(STRATA_USE_HIP)
 
 // Reference (pre-optimization) warp dot retained strictly for unit-test parity verification.

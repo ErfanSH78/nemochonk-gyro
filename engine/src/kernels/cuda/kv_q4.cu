@@ -68,6 +68,49 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
+// Fused in-place FWHT256 of two equal-sized buffers (`a` and `b`, each `n_rows` rows of 256 floats) in one launch.
+__global__ void fwht256_pair_kernel(float* __restrict__ a, float* __restrict__ b, int64_t n_rows, float scale) {
+    constexpr int warp_size = 32;
+    constexpr int N = 256;
+    constexpr int el_w = N / warp_size;   // 8
+
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (idx >= n_rows * 2) return;
+
+    float* row = (idx < n_rows) ? (a + idx * N) : (b + (idx - n_rows) * N);
+    float reg[el_w];
+    const int lane = threadIdx.x;
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) reg[i] = row[i * warp_size + lane] * scale;
+
+#pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+        for (int j = 0; j < el_w; ++j) {
+            const float val = reg[j];
+            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+        }
+    }
+#pragma unroll
+    for (int h = warp_size; h < N; h *= 2) {
+        const int step = h / warp_size;
+#pragma unroll
+        for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k] = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) row[i * warp_size + lane] = reg[i];
+}
+
 // One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
 // q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
@@ -190,6 +233,15 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
+}
+
+void fwht256_inplace_pair_cuda(float* a, float* b, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    const int rows_per_block = 4;
+    const int64_t num_blocks = (n_rows * 2 + rows_per_block - 1) / rows_per_block;
+    fwht256_pair_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        a, b, n_rows, 1.0f / 16.0f);
+    check("fwht256_pair launch");
 }
 
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,

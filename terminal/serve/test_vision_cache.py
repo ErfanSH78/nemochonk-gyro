@@ -27,6 +27,9 @@ def record(data):
     return hashlib.sha256(data).digest()
 
 
+server.Vision.CACHE_IMAGES = 64           # the tests fill the cache past its bound; a small bound keeps them short
+server.CombinedPictures.KEEP_IDLE = 0       # Windows keeps a few finished picture files; these tests count every file
+
 class EncoderPipe:
     def __init__(self, root):
         self.root, self.calls, self.fail_at = root, 0, None

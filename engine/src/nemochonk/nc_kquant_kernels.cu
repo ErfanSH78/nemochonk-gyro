@@ -3,6 +3,7 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1088,6 +1089,55 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+// Bit-identical BF16-weight counterpart to k_f32_gemv_vec for F32 tensors whose low 16 bits are all zero
+// (e.g. ffn_gate_inp): identical K4 loop, identical FMA order, float accumulators, half the memory bandwidth.
+template <typename OutT, int NC = 6>
+__global__ void __launch_bounds__(128, 4)
+k_bf16_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
+                    const __nv_bfloat16* __restrict__ W,
+                    OutT* __restrict__ C, int M, int N, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+    const int K4 = K >> 2;
+    const uint2* wr = reinterpret_cast<const uint2*>(W + (int64_t)row * K);
+    float acc[NC];
+    #pragma unroll
+    for (int m = 0; m < NC; ++m) acc[m] = 0.0f;
+    for (int i = lane; i < K4; i += 32) {
+        uint2 wv = __ldg(wr + i);
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const float w0 = kq_bf16_to_f32(wb[0]);
+        const float w1 = kq_bf16_to_f32(wb[1]);
+        const float w2 = kq_bf16_to_f32(wb[2]);
+        const float w3 = kq_bf16_to_f32(wb[3]);
+        #pragma unroll
+        for (int m = 0; m < NC; ++m) {
+            if (m < M) {
+                uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K) + i);
+                const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+                float s = acc[m];
+                s = fmaf(kq_bf16_to_f32(ab[0]), w0, s);
+                s = fmaf(kq_bf16_to_f32(ab[1]), w1, s);
+                s = fmaf(kq_bf16_to_f32(ab[2]), w2, s);
+                s = fmaf(kq_bf16_to_f32(ab[3]), w3, s);
+                acc[m] = s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < NC; ++m) {
+        if (m < M) {
+            float s = kq_warp_sum(acc[m]);
+            if (lane == 0) {
+                if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = s;
+                else C[(int64_t)m * N + row] = kq_f32_to_bf16(s);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 4. Fast Prefill Dequant Kernels (K-Quant -> BF16 on sm_80+ / FP16 on sm_75)
 //    1 warp per superblock (256w) -> 8 outputs/lane, 0 spills, ~700+ GB/s!
@@ -1772,6 +1822,77 @@ void launch_f32_gemv_vec(const __nv_bfloat16* A, const float* W, OutT* C,
 }
 
 template <typename OutT>
+void launch_bf16_f32_gemv_vec(const __nv_bfloat16* A, const __nv_bfloat16* W, OutT* C,
+                              int M, int N, int K, cudaStream_t stream) {
+    const int blocks = (N + 3) / 4;
+    if (M == 1) {
+        k_bf16_f32_gemv_vec<OutT, 1><<<blocks, 128, 0, stream>>>(A, W, C, 1, N, K);
+    } else if (M <= 4) {
+        k_bf16_f32_gemv_vec<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, M, N, K);
+    } else if (M <= 6) {
+        k_bf16_f32_gemv_vec<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, M, N, K);
+    } else {
+        k_bf16_f32_gemv_vec<OutT, NC_KQUANT_GEMV_MAX_M><<<blocks, 128, 0, stream>>>(A, W, C, M, N, K);
+    }
+}
+
+}  // namespace
+
+void nc_bf16_f32_exact_linear(cublasHandle_t handle,
+                              const __nv_bfloat16* A, const __nv_bfloat16* W,
+                              __nv_bfloat16* C, int M, int N, int K,
+                              __nv_bfloat16* deq_scratch, cudaStream_t stream,
+                              size_t scratch_elems) {
+    const size_t need_f32 = (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N));
+    if (M <= NC_KQUANT_GEMV_MAX_M || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+        for (int m = 0; m < M; m += NC_KQUANT_GEMV_MAX_M) {
+            int mc = (M - m < NC_KQUANT_GEMV_MAX_M) ? (M - m) : NC_KQUANT_GEMV_MAX_M;
+            launch_bf16_f32_gemv_vec<__nv_bfloat16>(
+                A + (int64_t)m * K, W, C + (int64_t)m * N, mc, N, K, stream);
+        }
+        return;
+    }
+    float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+    float* a_f32 = w_f32 + (int64_t)N * K;
+    float* c_f32 = a_f32 + (int64_t)M * K;
+    k_kq_bf16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(W, w_f32, (int64_t)N * K);
+    k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasSetStream(handle, stream);
+    cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                 w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                 c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
+}
+
+void nc_bf16_f32_exact_linear_f32(cublasHandle_t handle,
+                                  const __nv_bfloat16* A, const __nv_bfloat16* W,
+                                  float* C, int M, int N, int K,
+                                  __nv_bfloat16* deq_scratch, cudaStream_t stream,
+                                  size_t scratch_elems) {
+    const size_t need_f32 = (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K);
+    if (M <= NC_KQUANT_GEMV_MAX_M || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+        for (int m = 0; m < M; m += NC_KQUANT_GEMV_MAX_M) {
+            int mc = (M - m < NC_KQUANT_GEMV_MAX_M) ? (M - m) : NC_KQUANT_GEMV_MAX_M;
+            launch_bf16_f32_gemv_vec<float>(
+                A + (int64_t)m * K, W, C + (int64_t)m * N, mc, N, K, stream);
+        }
+        return;
+    }
+    float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+    float* a_f32 = w_f32 + (int64_t)N * K;
+    k_kq_bf16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(W, w_f32, (int64_t)N * K);
+    k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasSetStream(handle, stream);
+    cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                 w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                 C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+}
+
+namespace {
+
+template <typename OutT>
 void dispatch_kquant_gemv(NcQuantType qtype, const uint8_t* W, const uint8_t* img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
     switch (qtype) {
@@ -1902,6 +2023,116 @@ k_kquant_gemv_multi_t1(NcKqMultiDesc desc,
     }
 }
 
+// Multi-projection tiled-smem GEMV for M = 2..8 (Q4_K / Q6_K), bit-identical to one call per matrix.
+template <int NC, int R, int WPB>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_kquant_gemv4_multi(NcKqMultiDesc desc,
+                     const uint8_t* __restrict__ act_img,
+                     int K, size_t col_bytes, size_t dsz) {
+    int p = 0;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        if (i < desc.n_entries && (int)blockIdx.x >= desc.e[i].blk_end) p = i + 1;
+    }
+    if (p >= desc.n_entries) return;
+
+    const NcKqMultiEntry ent = desc.e[p];
+    const int local_blk = (int)blockIdx.x - ent.blk_start;
+    const int warp_id   = (int)threadIdx.x >> 5;
+    const int lane      = (int)threadIdx.x & 31;
+    const int row0      = (local_blk * WPB + warp_id) * R;
+    const bool active_warp = (row0 < ent.N);
+    const bool is_q4k   = (ent.qtype == static_cast<uint8_t>(NcQuantType::Q4_K));
+
+    const size_t rb = is_q4k ? kq_row_bytes_ct<NcQuantType::Q4_K>(K)
+                             : kq_row_bytes_ct<NcQuantType::Q6_K>(K);
+    const uint8_t* wr0[R];
+    if (active_warp) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < ent.N) ? (row0 + r) : (ent.N - 1);
+            wr0[r] = ent.W + (size_t)rr * rb;
+        }
+    }
+
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+
+    constexpr size_t kTileDsz = 128u;
+    const size_t tile_cs = is_q4k ? 1280u : 1152u;
+    __shared__ uint4 s_tile_u4[(NC * 1280u) >> 4];
+    uint8_t* s_tile = reinterpret_cast<uint8_t*>(s_tile_u4);
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int k_tile = (K - k0 < 1024) ? (K - k0) : 1024;
+        const int q_u4 = k_tile >> 4;
+        const int d_f  = k_tile >> 5;
+
+        const int tot_q = NC * q_u4;
+        for (int idx = threadIdx.x; idx < tot_q; idx += WPB * 32) {
+            const int j = idx / q_u4;
+            const int u = idx - j * q_u4;
+            const uint4* src = reinterpret_cast<const uint4*>(act_img + (size_t)j * col_bytes + k0);
+            reinterpret_cast<uint4*>(s_tile + (size_t)j * tile_cs)[u] = __ldg(src + u);
+        }
+        const int tot_d = NC * d_f;
+        for (int idx = threadIdx.x; idx < tot_d; idx += WPB * 32) {
+            const int j = idx / d_f;
+            const int f = idx - j * d_f;
+            const uint8_t* xc = act_img + (size_t)j * col_bytes;
+            const int blk_off = (k0 >> 5) + f;
+            reinterpret_cast<float*>(s_tile + (size_t)j * tile_cs + k_tile)[f] =
+                __ldg(reinterpret_cast<const float*>(xc + K) + blk_off);
+            if (is_q4k) {
+                reinterpret_cast<float*>(s_tile + (size_t)j * tile_cs + k_tile + kTileDsz)[f] =
+                    __ldg(reinterpret_cast<const float*>(xc + K + dsz) + blk_off);
+            }
+        }
+        __syncthreads();
+
+        if (active_warp) {
+            const size_t w_off = is_q4k ? kq_row_bytes_ct<NcQuantType::Q4_K>(k0)
+                                        : kq_row_bytes_ct<NcQuantType::Q6_K>(k0);
+            const uint8_t* wr[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) wr[r] = wr0[r] + w_off;
+            if (is_q4k) {
+                warp_dot_q4k<NC, R, true>(wr, k_tile >> 8, s_tile, 1280u, k_tile, kTileDsz, NC, lane, acc);
+            } else {
+                warp_dot_q6k_a4<NC, R, true>(wr, k_tile >> 8, s_tile, 1152u, k_tile, lane, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active_warp) return;
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            acc[r][j] = kq_warp_sum(acc[r][j]);
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < ent.N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    ent.C[(int64_t)j * ent.N + row] = kq_f32_to_bf16(acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 #endif  // !defined(STRATA_USE_HIP)
 
@@ -1939,6 +2170,99 @@ void nc_kquant_linear_multi_t1(int n_entries,
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs_b = nc_act_img_col_bytes(K);
     k_kquant_gemv_multi_t1<<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz);
+#endif
+}
+
+bool nc_kquant_multi_m24_qtype_ok(NcQuantType qt) noexcept {
+#if defined(STRATA_USE_HIP)
+    (void)qt;
+    return false;
+#else
+    return qt == NcQuantType::Q4_K || qt == NcQuantType::Q6_K;
+#endif
+}
+
+static std::atomic<uint64_t> s_multi_m24_launches{0};
+uint64_t nc_kquant_multi_m24_launches() noexcept { return s_multi_m24_launches.load(std::memory_order_relaxed); }
+
+bool nc_kquant_linear_multi_m24(int n_entries,
+                                const NcQuantType* qtypes,
+                                const uint8_t* const* ws,
+                                __nv_bfloat16* const* cs,
+                                const int* ns,
+                                const uint8_t* act_img,
+                                int M, int K, cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    (void)n_entries; (void)qtypes; (void)ws; (void)cs; (void)ns; (void)act_img; (void)M; (void)K; (void)stream;
+    return false;
+#else
+    static_assert(NC_KQUANT_GEMV_MAX_M == 8, "nc_kquant_linear_multi_m24 dispatch assumes NC_KQUANT_GEMV_MAX_M == 8");
+    if (n_entries < 2 || n_entries > 6 || !act_img || M < 2 || M > NC_KQUANT_GEMV_MAX_M || K <= 0 || (K & 255) != 0) return false;
+    if (!kq_gemv4_enabled()) return false;
+    int total_N = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        if (!nc_kquant_multi_m24_qtype_ok(qtypes[i]) || !ws[i] || !cs[i] || ns[i] <= 0) return false;
+        if ((reinterpret_cast<uintptr_t>(ws[i]) & 3u) != 0u) return false;
+        total_N += ns[i];
+    }
+    const bool use_r4 = (M <= 4) && kq_gemv4_use_r4(total_N);
+    const int rows_per_blk = use_r4 ? 16 : 8;
+    NcKqMultiDesc desc{};
+    desc.n_entries = n_entries;
+    int total_blks = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        const int nb = (ns[i] + rows_per_blk - 1) / rows_per_blk;
+        desc.e[i] = NcKqMultiEntry{ws[i], cs[i], ns[i], total_blks, total_blks + nb, static_cast<uint8_t>(qtypes[i])};
+        total_blks += nb;
+    }
+    if (total_blks <= 0) return false;
+    {
+        // NC=7 (8960 B/block) and NC=8 (10240 B/block) need 64 KiB shared memory for 4 blocks/SM on sm_75.
+        // Set at the first call of any size, so that it is in place before a CUDA graph captures them.
+        static std::atomic<uint32_t> s_multi_m78_carveout_done{0u};
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+            const uint32_t bit = 1u << (unsigned)dev;
+            if ((s_multi_m78_carveout_done.load(std::memory_order_relaxed) & bit) == 0u) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
+                                        cap_status != cudaStreamCaptureStatusNone);
+                if (!capturing) {
+                    const cudaError_t errs[] = {
+                        cudaFuncSetAttribute(k_kquant_gemv4_multi<7, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                        cudaFuncSetAttribute(k_kquant_gemv4_multi<8, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    };
+                    s_multi_m78_carveout_done.fetch_or(bit, std::memory_order_relaxed);
+                    for (cudaError_t e : errs) {
+                        if (e != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs_b = nc_act_img_col_bytes(K);
+    if (use_r4) {
+        if (M == 2)      k_kquant_gemv4_multi<2, 4, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz);
+        else if (M == 3) k_kquant_gemv4_multi<3, 4, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz);
+        else             k_kquant_gemv4_multi<4, 4, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz);
+    } else {
+        switch (M) {
+            case 2: k_kquant_gemv4_multi<2, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 3: k_kquant_gemv4_multi<3, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 4: k_kquant_gemv4_multi<4, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 5: k_kquant_gemv4_multi<5, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 6: k_kquant_gemv4_multi<6, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 7: k_kquant_gemv4_multi<7, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            case 8: k_kquant_gemv4_multi<8, 2, 4><<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz); break;
+            default: return false;
+        }
+    }
+    s_multi_m24_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
 #endif
 }
 

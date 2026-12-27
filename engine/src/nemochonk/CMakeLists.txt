@@ -120,6 +120,23 @@ endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
+# The DFlash2 drafter (--draft dflash2): Strata's own, bound through bind_raw (STRATA_DF2_NO_BIND), with the kernels it calls. NVIDIA only.
+if(NOT NEMOCHONK_HIP)
+  add_library(nemochonk_dflash2 STATIC nc_dflash2.cpp ${_engine_root}/src/core/dflash2.cpp ${_engine_root}/src/core/weights.cpp
+    ${_engine_root}/src/kernels/cuda/dflash2.cu ${_engine_root}/src/kernels/cuda/native_mmvq.cu ${_engine_root}/src/kernels/cuda/elementwise.cu
+    ${_engine_root}/src/kernels/cuda/verify_kernels.cu ${_engine_root}/src/kernels/cuda/tree_verify_kernels.cu ${_engine_root}/src/kernels/cuda/dense_i8_tc.cu
+    ${_engine_root}/src/kernels/cuda/iq_kernels.cu ${_engine_root}/src/kernels/cuda/vhead_bitplane.cu
+    ${_engine_root}/src/kernels/cuda/rdna_mmvq.cu ${_engine_root}/src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+  target_include_directories(nemochonk_dflash2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include ${_engine_root}/third_party/strata-ggml/ggml/include
+    ${_engine_root}/third_party/strata-ggml/ggml/src ${_engine_root}/third_party/ggml)
+  target_compile_definitions(nemochonk_dflash2 PRIVATE STRATA_DF2_NO_BIND=1 STRATA_HAVE_DFLASH2=1 STRATA_VERIFY_MAX_T=8)
+  set_source_files_properties(${_engine_root}/src/kernels/cuda/native_mmvq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)   # MSVC refuses these files as C++17; older nvcc has no C++20
+    set_target_properties(nemochonk_dflash2 PROPERTIES CUDA_STANDARD 20)
+  endif()
+  target_link_libraries(nemochonk_dflash2 PUBLIC CUDA::cudart)
+  target_link_libraries(nemochonk_core PUBLIC nemochonk_dflash2)
+endif()
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include
@@ -207,6 +224,8 @@ endif()
 if(_nc_standalone)
   enable_testing()
 endif()
+add_executable(nc_draft_pace_test nc_draft_pace_test.cpp)
+add_test(NAME nc_draft_pace_test COMMAND nc_draft_pace_test)
 add_executable(nc_batch_test nc_batch_test.cpp)
 target_link_libraries(nc_batch_test PRIVATE nemochonk_core)
 if(_nc_target_cuda_archs)

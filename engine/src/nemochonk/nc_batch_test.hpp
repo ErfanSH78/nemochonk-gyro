@@ -3,6 +3,8 @@
 #pragma once
 
 #include "nc_engine.hpp"
+#include "nc_draft_pace.hpp"
+#include "nc_kernels.cuh"
 #include "nc_image_cache.hpp"
 #include "nc_kld.hpp"
 #include "nc_kvarn.cuh"
@@ -6385,7 +6387,8 @@ namespace pipe_test_detail {
 // 4-block synthetic NemoChonk model ("ME*-ME*-") with one GDP+MoE block and one DSA+Dense block in each stage
 // when split_block = 2 (Stage 0: blocks 0..1, Stage 1: blocks 2..3), exercising MoE router sync + gpu_buckets +
 // DSA KV caches on both stage worker threads simultaneously.
-inline bool create_mini_pipeline_moe_model(const std::string& dir) {
+// gdp_dense: 6 blocks in which each card (split at block 3) also has a GDP block without experts
+inline bool create_mini_pipeline_moe_model(const std::string& dir, bool q4k_tq2t_geom = false, bool gdp_dense = false) {
     using namespace batch_test_detail;
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -6407,15 +6410,15 @@ inline bool create_mini_pipeline_moe_model(const std::string& dir) {
     const int gdp_v_d = 64;
     const int gdp_hh = 3;
     const int E = 4;
-    const int L = 64;
-    const int I = 128;
+    const int L = q4k_tq2t_geom ? 256 : 64;
+    const int I = q4k_tq2t_geom ? 256 : 128;
 
     {
         std::ofstream pf(dir + "/params.json");
         if (!pf) return false;
         pf << "{\n"
            << "  \"dim\": " << H << ",\n"
-           << "  \"n_layers\": 8,\n"
+           << "  \"n_layers\": " << (gdp_dense ? 12 : 8) << ",\n"
            << "  \"head_dim\": " << head_dim << ",\n"
            << "  \"hidden_dim\": " << hidden_dim << ",\n"
            << "  \"n_heads\": " << n_heads << ",\n"
@@ -6424,7 +6427,7 @@ inline bool create_mini_pipeline_moe_model(const std::string& dir) {
            << "  \"vocab_size\": " << vocab << ",\n"
            << "  \"tied_embeddings\": false,\n"
            << "  \"max_position_embeddings\": 1024,\n"
-           << "  \"hybrid_layer_pattern\": \"ME*-ME*-\",\n"
+           << "  \"hybrid_layer_pattern\": \"" << (gdp_dense ? "M-ME*-M-ME*-" : "ME*-ME*-") << "\",\n"
            << "  \"squared_relu_tanh_clamp_scale\": 8.0,\n"
            << "  \"unemb_logits_in_fp32\": true,\n"
            << "  \"dsa\": {\"topk\": " << dsa_topk << ", \"n_heads\": " << dsa_n_heads
@@ -6441,7 +6444,7 @@ inline bool create_mini_pipeline_moe_model(const std::string& dir) {
     NcConfig parsed_cfg;
     std::string cfg_err;
     if (!parse_nc_config(dir + "/params.json", parsed_cfg, cfg_err) ||
-        parsed_cfg.blocks.size() != 4 || parsed_cfg.num_moe_layers != 2 || parsed_cfg.num_dsa_layers != 2) {
+        parsed_cfg.blocks.size() != (gdp_dense ? 6u : 4u) || parsed_cfg.num_moe_layers != 2 || parsed_cfg.num_dsa_layers != 2) {
         std::fprintf(stderr, "FAIL: mini pipeline MoE config invalid: %s (blocks=%zu moe=%d dsa=%d)\n",
                      cfg_err.c_str(), parsed_cfg.blocks.size(), parsed_cfg.num_moe_layers, parsed_cfg.num_dsa_layers);
         return false;
@@ -6536,10 +6539,12 @@ inline bool create_mini_pipeline_moe_model(const std::string& dir) {
     };
 
     w.add_bf16("tok_embeddings.weight", {vocab, H}, rng, 0.25f);
-    add_gdp(0);   add_moe(0);  // the loader reads an E block from its mixer's layer number
-    add_dsa(2);   add_dense(3);
-    add_gdp(4);   add_moe(4);
-    add_dsa(6);   add_dense(7);
+    for (int half = 0, l = 0; half < 2; ++half) {
+        if (gdp_dense) { add_gdp(l); add_dense(l + 1); l += 2; }
+        add_gdp(l);     add_moe(l);  // the loader reads an E block from its mixer's layer number
+        add_dsa(l + 2); add_dense(l + 3);
+        l += 4;
+    }
     w.add_f32("wide_residual_readout.read_logit", {3}, {0.3f, -0.1f, 0.2f});
     w.add_bf16("norm.weight", {H}, rng, 0.05f, 1.0f);
     w.add_bf16("output.weight", {vocab, H}, rng, 0.08f);
@@ -6994,6 +6999,1622 @@ inline bool test_pipeline_lifecycle(const std::string& model_dir) {
     return true;
 }
 
+inline bool test_pipeline_dflash2_stub(const std::string& model_dir) {
+    // 1. Host-only pacing check: joint selection + <=32-tick pause on prose + Trial backoff.
+    {
+        NcPipeDraftPace pace;
+        float code_probs[4 * 3] = {0.92f, 0.85f, 0.78f,  0.88f, 0.80f, 0.70f,
+                                   0.90f, 0.82f, 0.72f,  0.86f, 0.75f, 0.65f};
+        int max_d[4] = {3, 3, 3, 3};
+        int chosen[4] = {};
+        const int added = pace.choose_drafts(4, code_probs, max_d, 16, chosen);
+        if (added <= 0 || added > 12) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): expected >0 drafts for code, got %d\n", added);
+            return false;
+        }
+        if (pace.should_draft(4) || !pace.should_draft(3)) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): groups of 4 chats must not draft, groups of 3 must\n");
+            return false;
+        }
+        for (int t = 0; t < NcPipeDraftPace::kWarmTicks; ++t) {
+            pace.observe(4, 8, /*called_drafter=*/true, 4, 0, 4, 2.0, 2.3, 13.1, 30.0);
+        }
+        if (pace.is_paused() || pace.win_count != 0) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): warm-up ticks were judged\n");
+            return false;
+        }
+        for (int t = 0; t < 32; ++t) {
+            pace.observe(4, 8, /*called_drafter=*/true, 4, 1, 5, 2.0, 2.3, 13.1, 15.4);
+        }
+        if (!pace.is_paused()) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): pacer did not pause within 32 losing ticks\n");
+            return false;
+        }
+        for (int t = 0; t < NcPipeDraftPace::kPauseMinTicks; ++t) {
+            pace.observe(4, 4, /*called_drafter=*/false, 0, 0, 4, 0.0, 0.0, 8.9, 8.9);
+        }
+        if (pace.mode != NcPipeDraftPace::Mode::Trial) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): pacer did not enter Trial after pause\n");
+            return false;
+        }
+        for (int t = 0; t < NcPipeDraftPace::kWarmTicks + NcPipeDraftPace::kTrialTicks; ++t) {
+            pace.observe(4, 8, /*called_drafter=*/true, 4, 1, 5, 2.0, 2.3, 13.1, 15.4);
+        }
+        if (!pace.is_paused() || pace.pause_len != NcPipeDraftPace::kPauseMinTicks * 2) {
+            std::fprintf(stderr, "FAIL (pipe_df2_pace): failed Trial did not double pause_len\n");
+            return false;
+        }
+    }
+
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP pipeline_dflash2_stub: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] pipeline DFlash2 stub (2,3,8 chats, temp 0 & 1, mixed hits/misses, lifecycle, %s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    struct StubCase {
+        int n_chats;
+        bool sampled;
+        bool lifecycle;
+    };
+    const StubCase cases[] = {
+        {2, false, false}, {2, true, false},
+        {3, false, false}, {3, true, false},
+        {8, false, false}, {8, true, false},
+        {5, true,  true},
+    };
+
+    for (const auto& tc : cases) {
+        const int N = tc.n_chats;
+        NcEngineOpts o_ref, o_pipe;
+        o_ref.model_dir = model_dir;
+        o_ref.gpu_ids = gids;
+        o_ref.split_block = 2;
+        o_ref.max_ctx = 128;
+        o_ref.max_slots = N;
+        o_ref.max_chunk = 64;
+        o_ref.quiet = true;
+        o_ref.pipeline = false;
+
+        o_pipe = o_ref;
+        o_pipe.pipeline = true;
+
+        NcEngine eng_ref, eng_pipe;
+        std::string err;
+        if (!eng_ref.load(o_ref, err) || !eng_pipe.load(o_pipe, err)) {
+            std::fprintf(stderr, "FAIL (pipe_df2 N=%d sampled=%d life=%d): load: %s\n",
+                         N, (int)tc.sampled, (int)tc.lifecycle, err.c_str());
+            return false;
+        }
+
+        // Prepare prompts, seeds, max_tokens, and cancel/late-join settings.
+        std::vector<std::vector<int>> prompts((size_t)N);
+        std::vector<int> max_toks((size_t)N, 14);
+        std::vector<int> cancel_at((size_t)N, -1);
+        std::vector<bool> is_samp((size_t)N, tc.sampled);
+        std::vector<uint64_t> seeds((size_t)N, 0);
+        const int late_slot = tc.lifecycle ? (N - 1) : -1;
+        if (tc.lifecycle) {
+            const int lm[5] = {5, 9, 12, 7, 6};
+            for (int c = 0; c < N; ++c) {
+                max_toks[(size_t)c] = lm[c];
+                is_samp[(size_t)c] = (c % 2 == 1);
+            }
+            cancel_at[2] = 4;
+        }
+        for (int c = 0; c < N; ++c) {
+            seeds[(size_t)c] = 7000ULL + (uint64_t)c * 1337ULL + (tc.sampled ? 99ULL : 0ULL);
+            const int plen = 5 + (c % 4);
+            for (int j = 0; j < plen; ++j) prompts[(size_t)c].push_back(1 + ((c * 19 + j * 11) % 118));
+        }
+
+        // Reference run (no drafting, plain single-slot forward_tokens_slot) to get ground-truth tokens & post-state.
+        std::vector<std::vector<int>> ref_gen((size_t)N);
+        std::vector<std::vector<float>> ref_post_lg((size_t)N);
+        std::vector<int> ref_post_gid((size_t)N, 0);
+        std::vector<int> ref_pos((size_t)N, 0);
+        std::vector<std::vector<int>> ref_slot_toks((size_t)N);
+        const NcSamplingParams sp{1.0f, 1.0f, 0.0f, 0};
+
+        for (int c = 0; c < N; ++c) {
+            std::mt19937_64 rng(seeds[(size_t)c]);
+            std::vector<float> lg;
+            int gid = 0;
+            if (!eng_ref.forward_tokens_slot(c, prompts[(size_t)c].data(), (int)prompts[(size_t)c].size(),
+                                             is_samp[(size_t)c], is_samp[(size_t)c] ? &lg : nullptr,
+                                             is_samp[(size_t)c] ? nullptr : &gid, err)) {
+                std::fprintf(stderr, "FAIL (pipe_df2): ref prefill c=%d: %s\n", c, err.c_str());
+                return false;
+            }
+            int tok = is_samp[(size_t)c] ? nc_sample_logits(lg.data(), (int)lg.size(), sp, rng) : gid;
+            ref_gen[(size_t)c].push_back(tok);
+            const int target_n = (cancel_at[(size_t)c] > 0) ? cancel_at[(size_t)c] : max_toks[(size_t)c];
+            while ((int)ref_gen[(size_t)c].size() < target_n) {
+                if (!eng_ref.forward_tokens_slot(c, &tok, 1, is_samp[(size_t)c],
+                                                 is_samp[(size_t)c] ? &lg : nullptr,
+                                                 is_samp[(size_t)c] ? nullptr : &gid, err)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2): ref step c=%d: %s\n", c, err.c_str());
+                    return false;
+                }
+                tok = is_samp[(size_t)c] ? nc_sample_logits(lg.data(), (int)lg.size(), sp, rng) : gid;
+                ref_gen[(size_t)c].push_back(tok);
+            }
+            ref_pos[(size_t)c] = eng_ref.slot_pos(c);
+            ref_slot_toks[(size_t)c] = eng_ref.slot_tokens(c);
+            if (!eng_ref.forward_tokens_slot(c, &tok, 1, true, &ref_post_lg[(size_t)c], &ref_post_gid[(size_t)c], err)) {
+                std::fprintf(stderr, "FAIL (pipe_df2): ref post c=%d: %s\n", c, err.c_str());
+                return false;
+            }
+        }
+
+        // Stub drafter injects all 4 hit/miss patterns (all-right, wrong@0, wrong@1, wrong@2) mixed across chats.
+        std::vector<int> stub_calls((size_t)N, 0);
+        auto stub_fn = [&](int slot, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                           int32_t* drafts, float* probs) {
+            const int call_idx = stub_calls[(size_t)slot]++;
+            const int pat = (slot + call_idx) % 4; // 0: all right, 1: wrong@0, 2: wrong@1, 3: wrong@2
+            const int plen = (int)prompts[(size_t)slot].size();
+            // After committing n_new rows starting at pos0, next emitted token is ref_gen[slot][pos0 + n_new - plen].
+            // Wait: prefill put plen tokens (indices 0..plen-1), emitted ref_gen[0] (fed at pos=plen).
+            // So after committing pos0..pos0+n_new-1, the next token to be verified at row 0 is ref_gen[pos0+n_new-plen],
+            // and draft k (row 1+k) should match ref_gen[pos0+n_new-plen+1+k] if right!
+            const int base_idx = (int)(pos0 + n_new) - plen;
+            const auto& rg = ref_gen[(size_t)slot];
+            for (int k = 0; k < max_d; ++k) {
+                const int gi = base_idx + 1 + k;
+                int good_tok = (gi >= 0 && gi < (int)rg.size()) ? rg[(size_t)gi] : 7;
+                int bad_tok = (good_tok == 13) ? 14 : 13;
+                const bool make_wrong = (pat == 1 && k == 0) || (pat == 2 && k == 1) || (pat == 3 && k == 2);
+                drafts[k] = make_wrong ? bad_tok : good_tok;
+                probs[k] = 0.95f;
+            }
+        };
+        if (!eng_pipe.debug_enable_pipe_draft_stub(3, stub_fn, err)) {
+            std::fprintf(stderr, "FAIL (pipe_df2): enable stub: %s\n", err.c_str());
+            return false;
+        }
+        if (!eng_pipe.pipeline_dflash2_active()) {
+            std::fprintf(stderr, "FAIL (pipe_df2): pipeline_dflash2_active() is false\n");
+            return false;
+        }
+
+        // Run pipelined decode with stub drafting.
+        struct PChat {
+            int slot = 0;
+            bool active = false;
+            int last_tok = 0;
+            std::vector<int> gen;
+            std::mt19937_64 rng;
+            int pend_n = 0;
+            int32_t pend_toks[3] = {};
+        };
+        std::vector<PChat> ch((size_t)N);
+        auto prefill_one = [&](int c) -> bool {
+            ch[(size_t)c].slot = c;
+            ch[(size_t)c].rng.seed(seeds[(size_t)c]);
+            std::vector<float> lg;
+            int gid = 0;
+            if (!eng_pipe.forward_tokens_slot(c, prompts[(size_t)c].data(), (int)prompts[(size_t)c].size(),
+                                              is_samp[(size_t)c], is_samp[(size_t)c] ? &lg : nullptr,
+                                              is_samp[(size_t)c] ? nullptr : &gid, err)) return false;
+            int tok = is_samp[(size_t)c] ? nc_sample_logits(lg.data(), (int)lg.size(), sp, ch[(size_t)c].rng) : gid;
+            ch[(size_t)c].gen.push_back(tok);
+            ch[(size_t)c].last_tok = tok;
+            ch[(size_t)c].active = true;
+            return true;
+        };
+        for (int c = 0; c < N; ++c) {
+            if (c == late_slot) continue;
+            if (!prefill_one(c)) {
+                std::fprintf(stderr, "FAIL (pipe_df2): pipe prefill c=%d: %s\n", c, err.c_str());
+                return false;
+            }
+        }
+
+        struct DGrp {
+            int buf = 0;
+            std::vector<int> slots, counts, offs, tok_in, greedy;
+            std::vector<std::vector<float>> logits;
+            std::vector<NcBatchItem> items;
+            bool active() const { return !slots.empty(); }
+            void clear() { slots.clear(); counts.clear(); offs.clear(); tok_in.clear(); greedy.clear(); logits.clear(); items.clear(); }
+        };
+        const int max_rows = eng_pipe.pipeline_max_rows();
+        const int max_d = eng_pipe.pipeline_dflash2_max_drafts();
+        auto build_dgrp = [&](const std::vector<int>& svec, int buf, DGrp& g) {
+            g.clear();
+            g.buf = buf;
+            g.slots = svec;
+            int rem_budget = std::max(0, max_rows - (int)svec.size());
+            int total = 0;
+            for (size_t i = 0; i < svec.size(); ++i) {
+                const int c = svec[i];
+                const int target_n = (cancel_at[(size_t)c] > 0) ? cancel_at[(size_t)c] : max_toks[(size_t)c];
+                const int rem_t = std::max(0, target_n - 1 - (int)ch[(size_t)c].gen.size());
+                const int d = std::min({ch[(size_t)c].pend_n, max_d, rem_budget, rem_t});
+                g.offs.push_back(total);
+                g.counts.push_back(1 + d);
+                total += 1 + d;
+                rem_budget -= d;
+            }
+            g.tok_in.resize((size_t)total);
+            g.greedy.assign((size_t)total, 0);
+            g.logits.resize((size_t)total);
+            g.items.resize(svec.size());
+            for (size_t i = 0; i < svec.size(); ++i) {
+                const int c = svec[i];
+                const int off = g.offs[i], cnt = g.counts[i];
+                g.tok_in[(size_t)off] = ch[(size_t)c].last_tok;
+                for (int k = 0; k < cnt - 1; ++k) g.tok_in[(size_t)(off + 1 + k)] = ch[(size_t)c].pend_toks[k];
+                ch[(size_t)c].pend_n = 0;
+                g.items[i].slot = c;
+                g.items[i].token_ids = &g.tok_in[(size_t)off];
+                g.items[i].count = cnt;
+                g.items[i].need_full_logits = is_samp[(size_t)c];
+                if (cnt == 1) {
+                    g.items[i].out_last_logits = is_samp[(size_t)c] ? &g.logits[(size_t)off] : nullptr;
+                    g.items[i].out_greedy_id = is_samp[(size_t)c] ? nullptr : &g.greedy[(size_t)off];
+                } else {
+                    g.items[i].out_row_logits = is_samp[(size_t)c] ? &g.logits[(size_t)off] : nullptr;
+                    g.items[i].out_row_greedy_ids = is_samp[(size_t)c] ? nullptr : &g.greedy[(size_t)off];
+                }
+            }
+        };
+
+        int saw_acc[4] = {};
+        auto finish_dgrp = [&](DGrp& g, bool want_draft) -> bool {
+            if (!g.active()) return true;
+            if (!eng_pipe.pipeline_collect_logits(g.items, g.buf, err)) return false;
+            std::vector<NcPipeCommitItem> commits(g.slots.size());
+            for (size_t i = 0; i < g.slots.size(); ++i) {
+                const int c = g.slots[i];
+                const int off = g.offs[i], cnt = g.counts[i];
+                const int target_n = (cancel_at[(size_t)c] > 0) ? cancel_at[(size_t)c] : max_toks[(size_t)c];
+                int acc = 0;
+                for (int r = 0; r < cnt; ++r) {
+                    const int tid = is_samp[(size_t)c]
+                        ? nc_sample_logits(g.logits[(size_t)(off + r)].data(), (int)g.logits[(size_t)(off + r)].size(), sp, ch[(size_t)c].rng)
+                        : g.greedy[(size_t)(off + r)];
+                    ch[(size_t)c].gen.push_back(tid);
+                    ch[(size_t)c].last_tok = tid;
+                    acc = r;
+                    if ((int)ch[(size_t)c].gen.size() >= target_n) {
+                        ch[(size_t)c].active = false;
+                        break;
+                    }
+                    if (r + 1 < cnt && tid != g.tok_in[(size_t)(off + r + 1)]) break;
+                }
+                if (cnt > 1 && acc >= 0 && acc < 4) saw_acc[acc]++;
+                commits[i].slot = c;
+                commits[i].accepted = acc;
+                commits[i].last_token = ch[(size_t)c].last_tok;
+                commits[i].want_draft = want_draft && ch[(size_t)c].active;
+            }
+            std::vector<int32_t> drafts;
+            std::vector<float> probs;
+            if (!eng_pipe.pipeline_commit_and_draft(commits, g.buf, drafts, probs, nullptr, err)) return false;
+            for (size_t i = 0; i < g.slots.size(); ++i) {
+                const int c = g.slots[i];
+                if (commits[i].want_draft) {
+                    ch[(size_t)c].pend_n = max_d;
+                    for (int k = 0; k < 3; ++k) ch[(size_t)c].pend_toks[k] = drafts[i * 3 + (size_t)k];
+                }
+            }
+            g.clear();
+            return true;
+        };
+
+        DGrp inflight, prev;
+        int next_buf = 0, ticks = 0;
+        bool late_joined = (late_slot < 0);
+        auto drain = [&]() -> bool {
+            while (inflight.active() || prev.active()) {
+                if (!finish_dgrp(prev, /*want_draft=*/false)) return false;
+                bool s1 = false;
+                if (inflight.active()) {
+                    if (!eng_pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err)) return false;
+                    s1 = true;
+                }
+                if (s1) {
+                    bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+                    eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                    if (!s1_ok) { err = s1e; return false; }
+                    prev = std::move(inflight);
+                    inflight.clear();
+                }
+            }
+            for (auto& x : ch) x.pend_n = 0;
+            next_buf = 0;
+            return true;
+        };
+
+        while (true) {
+            if (!late_joined && ticks >= 3) {
+                if (!drain() || !prefill_one(late_slot)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2): late join: %s\n", err.c_str());
+                    return false;
+                }
+                late_joined = true;
+            }
+            if (inflight.active() || prev.active()) {
+                if (!finish_dgrp(prev, /*want_draft=*/true)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2): finish_dgrp: %s\n", err.c_str());
+                    return false;
+                }
+                bool s1 = false;
+                if (inflight.active()) {
+                    if (!eng_pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err)) {
+                        std::fprintf(stderr, "FAIL (pipe_df2): stage1: %s\n", err.c_str());
+                        return false;
+                    }
+                    s1 = true;
+                }
+                std::vector<int> ready;
+                for (int c = 0; c < N; ++c) {
+                    if (!ch[(size_t)c].active) continue;
+                    if (std::find(inflight.slots.begin(), inflight.slots.end(), c) != inflight.slots.end()) continue;
+                    ready.push_back(c);
+                }
+                if (s1 && (int)ready.size() >= (int)inflight.slots.size() + 2) {
+                    ready.resize(ready.size() - (size_t)(((int)ready.size() - (int)inflight.slots.size()) / 2));
+                }
+                DGrp next_pg;
+                bool s0 = false;
+                if (s1 && !ready.empty()) {
+                    build_dgrp(ready, next_buf, next_pg);
+                    if (!eng_pipe.pipeline_launch_stage0(next_pg.items, next_buf, err)) {
+                        std::fprintf(stderr, "FAIL (pipe_df2): stage0: %s\n", err.c_str());
+                        return false;
+                    }
+                    s0 = true;
+                }
+                bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+                if (s0 || s1) {
+                    eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                    if ((s0 && !s0_ok) || (s1 && !s1_ok)) {
+                        std::fprintf(stderr, "FAIL (pipe_df2): wait: %s %s\n", s0e.c_str(), s1e.c_str());
+                        return false;
+                    }
+                }
+                if (s1) { prev = std::move(inflight); inflight.clear(); }
+                if (s0) { inflight = std::move(next_pg); next_buf = 1 - next_buf; }
+                ticks++;
+                continue;
+            }
+            std::vector<int> act;
+            for (int c = 0; c < N; ++c) if (ch[(size_t)c].active) act.push_back(c);
+            if (act.empty()) break;
+            if (act.size() >= 2) {
+                const size_t nA = (act.size() + 1) / 2;
+                std::vector<int> grpA(act.begin(), act.begin() + (std::ptrdiff_t)nA);
+                DGrp pg;
+                build_dgrp(grpA, 0, pg);
+                if (!eng_pipe.pipeline_launch_stage0(pg.items, 0, err)) return false;
+                bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+                eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                if (!s0_ok) { err = s0e; return false; }
+                inflight = std::move(pg);
+                next_buf = 1;
+                ticks++;
+            } else {
+                const int c = act[0];
+                std::vector<float> lg;
+                int gid = 0;
+                if (!eng_pipe.forward_tokens_slot(c, &ch[(size_t)c].last_tok, 1, is_samp[(size_t)c],
+                                                  is_samp[(size_t)c] ? &lg : nullptr,
+                                                  is_samp[(size_t)c] ? nullptr : &gid, err)) return false;
+                const int tid = is_samp[(size_t)c] ? nc_sample_logits(lg.data(), (int)lg.size(), sp, ch[(size_t)c].rng) : gid;
+                ch[(size_t)c].gen.push_back(tid);
+                ch[(size_t)c].last_tok = tid;
+                const int target_n = (cancel_at[(size_t)c] > 0) ? cancel_at[(size_t)c] : max_toks[(size_t)c];
+                if ((int)ch[(size_t)c].gen.size() >= target_n) ch[(size_t)c].active = false;
+                ticks++;
+            }
+        }
+        if (!drain()) return false;
+
+        if (!tc.lifecycle && (saw_acc[0] == 0 || saw_acc[1] == 0 || saw_acc[2] == 0 || saw_acc[3] == 0)) {
+            std::fprintf(stderr, "FAIL (pipe_df2 N=%d sampled=%d): missing accept pattern [%d,%d,%d,%d]\n",
+                         N, (int)tc.sampled, saw_acc[0], saw_acc[1], saw_acc[2], saw_acc[3]);
+            return false;
+        }
+
+        // Verify exact token parity AND exact post-run KV/GDP state parity.
+        for (int c = 0; c < N; ++c) {
+            if (ch[(size_t)c].gen != ref_gen[(size_t)c]) {
+                std::fprintf(stderr, "FAIL (pipe_df2 N=%d sampled=%d life=%d): chat %d token mismatch\n",
+                             N, (int)tc.sampled, (int)tc.lifecycle, c);
+                return false;
+            }
+            if (eng_pipe.slot_pos(c) != ref_pos[(size_t)c] || eng_pipe.slot_tokens(c) != ref_slot_toks[(size_t)c]) {
+                std::fprintf(stderr, "FAIL (pipe_df2 N=%d sampled=%d life=%d): chat %d state pos/tokens mismatch (%d vs %d)\n",
+                             N, (int)tc.sampled, (int)tc.lifecycle, c, eng_pipe.slot_pos(c), ref_pos[(size_t)c]);
+                return false;
+            }
+            std::vector<float> got_lg;
+            int got_gid = 0;
+            if (!eng_pipe.forward_tokens_slot(c, &ch[(size_t)c].last_tok, 1, true, &got_lg, &got_gid, err)) {
+                std::fprintf(stderr, "FAIL (pipe_df2): post-state forward c=%d: %s\n", c, err.c_str());
+                return false;
+            }
+            const float diff = batch_test_detail::max_abs_diff(got_lg, ref_post_lg[(size_t)c]);
+            if (got_gid != ref_post_gid[(size_t)c] || !(diff < 0.25f)) {
+                std::fprintf(stderr, "FAIL (pipe_df2 N=%d sampled=%d life=%d): chat %d post-state logits differ (gid %d vs %d, max_diff=%.4f)\n",
+                             N, (int)tc.sampled, (int)tc.lifecycle, c, got_gid, ref_post_gid[(size_t)c], diff);
+                return false;
+            }
+        }
+    }
+
+    std::printf("  PASS: pipeline DFlash2 stub (2/3/8 chats, temp 0 & 1, mixed hits/misses, lifecycle, pacing)\n");
+    return true;
+}
+
+// Verify overlapped pipeline drafting with delayed card 1 rollback:
+//   - Stage 1(A) runs while B collects, rolls back card 0, drafts, and launches Stage 0(B)
+//   - Card 1 rollback of B is queued after Stage 1(A) and before Stage 1(B)
+//   - Partial rejections occur in both groups
+//   - One chat ends while its card 1 rollback is pending, then a new chat reuses its slot
+//   - Fails if the delayed card 1 rollback is skipped (corrupts card 1 GDP state -> greedy mismatch)
+inline bool test_pipeline_dflash2_delayed_rollback(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP pipeline_dflash2_delayed_rollback: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] pipeline DFlash2 delayed card-1 rollback (both groups, finish-pending, slot reuse, %s)...\n",
+                two_phys ? "2 GPUs" : "same-GPU 2-stage");
+    std::fflush(stdout);
+
+    const std::vector<std::vector<int>> prompts = {
+        {3, 11, 27, 45},   // chat 0 (slot 0, group A)
+        {5, 19, 33, 61},   // chat 1 (slot 1, group A)
+        {7, 23, 41, 79},   // chat 2 (slot 2, group B, ends early while rollback pending)
+        {9, 29, 53, 83},   // chat 3 (slot 3, group B)
+        {13, 37, 67, 97},  // chat 4 (reuses slot 2 after chat 2 ends)
+    };
+    const int target_toks[5] = {16, 16, 6, 16, 12};
+    constexpr int kSlots = 4;
+
+    NcEngineOpts base;
+    base.model_dir = model_dir;
+    base.gpu_ids = gids;
+    base.split_block = 2;
+    base.max_ctx = 128;
+    base.max_chunk = 32;
+    base.vram_reserve_gib = 0.05;
+    base.quiet = true;
+
+    NcEngineOpts o_ref = base;
+    o_ref.max_slots = 5;
+    o_ref.pipeline = false;
+    NcEngineOpts o_pipe = base;
+    o_pipe.max_slots = kSlots;
+    o_pipe.pipeline = true;
+
+    NcEngine eng_ref, eng_pipe;
+    std::string err;
+    if (!eng_ref.load(o_ref, err) || !eng_pipe.load(o_pipe, err)) {
+        std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): load: %s\n", err.c_str());
+        return false;
+    }
+    const int V = eng_ref.config().vocab_size;
+
+    // 1. Exact greedy reference without drafting for all 5 chats.
+    std::vector<std::vector<int>> ref_gen(5);
+    for (int c = 0; c < 5; ++c) {
+        int tok = 0;
+        if (!eng_ref.forward_tokens_slot(c, prompts[(size_t)c].data(), (int)prompts[(size_t)c].size(),
+                                        false, nullptr, &tok, err)) {
+            std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): ref prefill c=%d: %s\n", c, err.c_str());
+            return false;
+        }
+        ref_gen[(size_t)c].push_back(tok);
+        for (int t = 1; t < target_toks[c]; ++t) {
+            int nxt = 0;
+            if (!eng_ref.forward_tokens_slot(c, &tok, 1, false, nullptr, &nxt, err)) {
+                std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): ref decode c=%d t=%d: %s\n", c, t, err.c_str());
+                return false;
+            }
+            ref_gen[(size_t)c].push_back(nxt);
+            tok = nxt;
+        }
+    }
+
+    // 2. Stub drafter: draft 0 matches ref_gen, drafts 1 & 2 mismatch -> partial rejection (acc=1, committed=2 < sent=4).
+    int chat_of_slot[kSlots] = {0, 1, 2, 3};
+    auto stub_fn = [&](int slot, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                       int32_t* drafts, float* probs) {
+        const int c = chat_of_slot[slot];
+        const int next_idx = (int)(pos0 + n_new) - (int)prompts[(size_t)c].size();
+        for (int k = 0; k < max_d; ++k) {
+            const int ridx = next_idx + 1 + k;
+            const int ref_tok = (ridx >= 0 && ridx < (int)ref_gen[(size_t)c].size())
+                ? ref_gen[(size_t)c][(size_t)ridx] : ((c * 13 + k + 5) % V);
+            drafts[k] = (k == 0) ? ref_tok : ((ref_tok + k) % V);
+            probs[k] = 0.85f;
+        }
+    };
+    if (!eng_pipe.debug_enable_pipe_draft_stub(3, stub_fn, err)) {
+        std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): enable stub: %s\n", err.c_str());
+        return false;
+    }
+
+    struct SlotRun {
+        int chat = -1;
+        int last_tok = 0;
+        bool active = false;
+        int pend_n = 0;
+        int pend_toks[3] = {0, 0, 0};
+    };
+    SlotRun sr[kSlots];
+    std::vector<std::vector<int>> got_gen(5);
+
+    auto prefill_slot = [&](int s, int c) -> bool {
+        chat_of_slot[s] = c;
+        sr[s] = SlotRun{};
+        sr[s].chat = c;
+        int tok = 0;
+        if (!eng_pipe.forward_tokens_slot(s, prompts[(size_t)c].data(), (int)prompts[(size_t)c].size(),
+                                         false, nullptr, &tok, err)) return false;
+        got_gen[(size_t)c].push_back(tok);
+        sr[s].last_tok = tok;
+        sr[s].active = ((int)got_gen[(size_t)c].size() < target_toks[c]);
+        return true;
+    };
+    for (int s = 0; s < kSlots; ++s) {
+        if (!prefill_slot(s, s)) {
+            std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): prefill s=%d: %s\n", s, err.c_str());
+            return false;
+        }
+    }
+
+    struct DGrp {
+        int buf = 0;
+        std::vector<int> slots;
+        std::vector<int> offs, counts, tok_in, greedy;
+        std::vector<NcBatchItem> items;
+        bool active() const { return !slots.empty(); }
+        void clear() { slots.clear(); offs.clear(); counts.clear(); tok_in.clear(); greedy.clear(); items.clear(); }
+    };
+    const int max_rows = eng_pipe.pipeline_max_rows();
+    const int max_d = eng_pipe.pipeline_dflash2_max_drafts();
+    auto build_grp = [&](const std::vector<int>& svec, int buf, DGrp& g) {
+        g.clear();
+        g.buf = buf;
+        g.slots = svec;
+        int rem_budget = std::max(0, max_rows - (int)svec.size());
+        int total = 0;
+        for (int s : svec) {
+            const int d = std::min({sr[s].pend_n, max_d, rem_budget});
+            g.offs.push_back(total);
+            g.counts.push_back(1 + d);
+            total += 1 + d;
+            rem_budget -= d;
+        }
+        g.tok_in.resize((size_t)total);
+        g.greedy.assign((size_t)total, 0);
+        g.items.resize(svec.size());
+        for (size_t i = 0; i < svec.size(); ++i) {
+            const int s = svec[i];
+            const int off = g.offs[i], cnt = g.counts[i];
+            g.tok_in[(size_t)off] = sr[s].last_tok;
+            for (int k = 0; k < cnt - 1; ++k) g.tok_in[(size_t)(off + 1 + k)] = sr[s].pend_toks[k];
+            sr[s].pend_n = 0;
+            g.items[i].slot = s;
+            g.items[i].token_ids = &g.tok_in[(size_t)off];
+            g.items[i].count = cnt;
+            g.items[i].need_full_logits = false;
+            if (cnt == 1) g.items[i].out_greedy_id = &g.greedy[(size_t)off];
+            else          g.items[i].out_row_greedy_ids = &g.greedy[(size_t)off];
+        }
+    };
+
+    int partial_rej_grpA = 0, partial_rej_grpB = 0;
+    bool ended_with_pending_rb = false;
+    bool blocked_save_while_pending = false;
+    bool chat4_joined = false;
+
+    auto collect_and_commit = [&](DGrp& g, bool want_draft, bool defer_g1_rb, std::vector<int>& finished) -> bool {
+        if (!g.active()) return true;
+        if (!eng_pipe.pipeline_collect_logits(g.items, g.buf, err)) return false;
+        std::vector<NcPipeCommitItem> commits(g.slots.size());
+        for (size_t i = 0; i < g.slots.size(); ++i) {
+            const int s = g.slots[i];
+            const int c = sr[s].chat;
+            const int off = g.offs[i], cnt = g.counts[i];
+            int acc = 0;
+            for (int r = 0; r < cnt; ++r) {
+                const int tid = g.greedy[(size_t)(off + r)];
+                got_gen[(size_t)c].push_back(tid);
+                sr[s].last_tok = tid;
+                acc = r;
+                if ((int)got_gen[(size_t)c].size() >= target_toks[c]) {
+                    sr[s].active = false;
+                    finished.push_back(s);
+                    break;
+                }
+                if (r + 1 < cnt && tid != g.tok_in[(size_t)(off + r + 1)]) break;
+            }
+            if (defer_g1_rb && cnt > 1 && acc + 1 < cnt) {
+                if (s < 2) partial_rej_grpA++;
+                else       partial_rej_grpB++;
+                if (c == 2 && !sr[s].active) ended_with_pending_rb = true;
+            }
+            commits[i].slot = s;
+            commits[i].accepted = acc;
+            commits[i].last_token = sr[s].last_tok;
+            commits[i].want_draft = want_draft && sr[s].active;
+        }
+        std::vector<int32_t> drafts;
+        std::vector<float> probs;
+        if (!eng_pipe.pipeline_commit_and_draft(commits, g.buf, drafts, probs, nullptr, err, defer_g1_rb)) return false;
+        if (ended_with_pending_rb && defer_g1_rb && !blocked_save_while_pending) {
+            if (eng_pipe.save_prefix_checkpoint_slot(2)) {
+                err = "save_prefix_checkpoint_slot(2) succeeded while card 1 rollback was still pending";
+                return false;
+            }
+            blocked_save_while_pending = true;
+        }
+        for (size_t i = 0; i < g.slots.size(); ++i) {
+            const int s = g.slots[i];
+            if (commits[i].want_draft) {
+                sr[s].pend_n = max_d;
+                for (int k = 0; k < 3; ++k) sr[s].pend_toks[k] = drafts[i * 3 + (size_t)k];
+            }
+        }
+        g.clear();
+        return true;
+    };
+
+    DGrp inflight, prev;
+    int next_buf = 0;
+    auto drain = [&]() -> bool {
+        while (inflight.active() || prev.active()) {
+            std::vector<int> fin;
+            if (!collect_and_commit(prev, /*want_draft=*/false, /*defer_g1_rb=*/false, fin)) return false;
+            if (inflight.active()) {
+                if (!eng_pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err)) return false;
+                bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+                eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                if (!s1_ok) { err = s1e; return false; }
+                prev = std::move(inflight);
+                inflight.clear();
+            }
+        }
+        for (int s = 0; s < kSlots; ++s) sr[s].pend_n = 0;
+        next_buf = 0;
+        return true;
+    };
+
+    // Prime group A = {0, 1} into buf 0 so group A and group B = {2, 3} alternate.
+    {
+        DGrp g0;
+        build_grp({0, 1}, 0, g0);
+        if (!eng_pipe.pipeline_launch_stage0(g0.items, 0, err)) {
+            std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): prime stage0: %s\n", err.c_str());
+            return false;
+        }
+        bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+        eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+        if (!s0_ok) {
+            std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): prime wait: %s\n", s0e.c_str());
+            return false;
+        }
+        inflight = std::move(g0);
+        next_buf = 1;
+    }
+
+    bool need_reuse_slot2 = false;
+    while (true) {
+        if (need_reuse_slot2) {
+            if (!drain()) {
+                std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): drain before slot reuse: %s\n", err.c_str());
+                return false;
+            }
+            eng_pipe.reset_slot(2);
+            if (!prefill_slot(2, 4)) {
+                std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): prefill chat 4 in slot 2: %s\n", err.c_str());
+                return false;
+            }
+            chat4_joined = true;
+            need_reuse_slot2 = false;
+            // Re-prime group A = {0, 1} if active so overlapped ticks resume.
+            std::vector<int> grpA;
+            for (int s = 0; s < 2; ++s) if (sr[s].active) grpA.push_back(s);
+            if (!grpA.empty()) {
+                DGrp g0;
+                build_grp(grpA, 0, g0);
+                if (!eng_pipe.pipeline_launch_stage0(g0.items, 0, err)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): reprime stage0: %s\n", err.c_str());
+                    return false;
+                }
+                bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+                eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                if (!s0_ok) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): reprime wait: %s\n", s0e.c_str());
+                    return false;
+                }
+                inflight = std::move(g0);
+                next_buf = 1;
+            }
+        }
+
+        if (inflight.active() || prev.active()) {
+            // Overlapped tick: Stage 1(inflight) launches FIRST, then prev collects/rolls back card 0/drafts, then Stage 0(ready).
+            bool s1_started = false;
+            if (inflight.active()) {
+                if (!eng_pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): stage1: %s\n", err.c_str());
+                    return false;
+                }
+                s1_started = true;
+            }
+            std::vector<int> finished;
+            if (prev.active()) {
+                if (!collect_and_commit(prev, /*want_draft=*/true, /*defer_g1_rb=*/s1_started, finished)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): collect_and_commit: %s\n", err.c_str());
+                    return false;
+                }
+            }
+            std::vector<int> ready;
+            for (int s = 0; s < kSlots; ++s) {
+                if (!sr[s].active) continue;
+                if (std::find(inflight.slots.begin(), inflight.slots.end(), s) != inflight.slots.end()) continue;
+                ready.push_back(s);
+            }
+            DGrp next_pg;
+            bool s0_started = false;
+            if (s1_started && !ready.empty()) {
+                build_grp(ready, next_buf, next_pg);
+                if (!eng_pipe.pipeline_launch_stage0(next_pg.items, next_buf, err)) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): stage0: %s\n", err.c_str());
+                    return false;
+                }
+                s0_started = true;
+            }
+            bool s0_ok = true, s1_ok = true; std::string s0e, s1e;
+            if (s0_started || s1_started) {
+                eng_pipe.pipeline_wait_stages(s0_ok, s0e, s1_ok, s1e);
+                if (!s0_ok || !s1_ok) {
+                    std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): wait: s0=%s s1=%s\n", s0e.c_str(), s1e.c_str());
+                    return false;
+                }
+            }
+            if (s1_started) { prev = std::move(inflight); inflight.clear(); }
+            if (s0_started) { inflight = std::move(next_pg); next_buf = 1 - next_buf; }
+            for (int s : finished) {
+                if (s == 2 && !chat4_joined) {
+                    // Delayed card 1 rollback has now been queued; saving a checkpoint must succeed.
+                    if (!eng_pipe.save_prefix_checkpoint_slot(2)) {
+                        std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): save_prefix_checkpoint_slot(2) failed after wait\n");
+                        return false;
+                    }
+                    need_reuse_slot2 = true;
+                }
+            }
+            continue;
+        }
+
+        // Fallback single-chat finish if only 1 chat remains active.
+        std::vector<int> active_s;
+        for (int s = 0; s < kSlots; ++s) if (sr[s].active) active_s.push_back(s);
+        if (active_s.empty()) break;
+        for (int s : active_s) {
+            const int c = sr[s].chat;
+            int nxt = 0;
+            if (!eng_pipe.forward_tokens_slot(s, &sr[s].last_tok, 1, false, nullptr, &nxt, err)) {
+                std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): tail decode s=%d: %s\n", s, err.c_str());
+                return false;
+            }
+            got_gen[(size_t)c].push_back(nxt);
+            sr[s].last_tok = nxt;
+            if ((int)got_gen[(size_t)c].size() >= target_toks[c]) sr[s].active = false;
+        }
+    }
+
+    if (partial_rej_grpA == 0 || partial_rej_grpB == 0) {
+        std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): expected partial rejections in both groups (A=%d B=%d)\n",
+                     partial_rej_grpA, partial_rej_grpB);
+        return false;
+    }
+    if (!ended_with_pending_rb || !blocked_save_while_pending || !chat4_joined) {
+        std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): lifecycle checks failed (end_pend=%d blk_save=%d reuse=%d)\n",
+                     (int)ended_with_pending_rb, (int)blocked_save_while_pending, (int)chat4_joined);
+        return false;
+    }
+    for (int c = 0; c < 5; ++c) {
+        if (got_gen[(size_t)c] != ref_gen[(size_t)c]) {
+            std::fprintf(stderr, "FAIL (pipe_df2_delayed_rb): chat %d greedy mismatch (got %zu, ref %zu)\n",
+                         c, got_gen[(size_t)c].size(), ref_gen[(size_t)c].size());
+            return false;
+        }
+    }
+    std::printf("  PASS: pipeline DFlash2 delayed card-1 rollback (rejA=%d rejB=%d, finish-pending, slot-2 reuse)\n",
+                partial_rej_grpA, partial_rej_grpB);
+    return true;
+}
+
+// Verify one-chat DFlash2 overlapped drafting (up to 7 drafts) with a deterministic stub drafter:
+//   - Forced acceptance of every count 0..7 of 7 drafts, both greedy and sampled (temp 0.8, min_p 0.05)
+//   - Emitted tokens, slot pos/tokens, and post-last-round full logits match a plain non-drafting reference
+//   - End of text with a launch pending (context limit suppresses pre-launch; caller stop drains cleanly)
+//   - Slot switch with shared 1-slot drafter, reset_slot, and unload+reload with a launch pending
+inline bool test_one_chat_dflash2_stub(const std::string& model_dir, int split_block) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP one_chat_dflash2_stub: no CUDA GPU available\n");
+        return true;
+    }
+
+    NcEngineOpts base;
+    base.model_dir = model_dir;
+    base.gpu_ids = gids;
+    base.split_block = split_block;
+    base.max_ctx = 128;
+    base.max_chunk = 32;
+    base.vram_reserve_gib = 0.05;
+    base.quiet = true;
+    base.pipeline = false;
+
+    NcEngineOpts o_ref = base;
+    o_ref.max_slots = 2;
+    NcEngineOpts o_duo = base;
+    o_duo.max_slots = 1;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    if (!eng_ref.load(o_ref, err) || !eng_duo.load(o_duo, err)) {
+        std::fprintf(stderr, "FAIL (one_chat_df2): load: %s\n", err.c_str());
+        return false;
+    }
+    if (!eng_duo.duo_active()) {
+        std::printf("[nc_batch_test] SKIP one_chat_dflash2_stub: duo mode not active\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] one-chat DFlash2 stub (0..7 of 7 drafts, greedy & sampled, EOT, switch/reset/reload, %s)...\n",
+                two_phys ? "2 GPUs" : "same-GPU 2-stage");
+    std::fflush(stdout);
+
+    const int V = eng_ref.config().vocab_size;
+    const std::vector<int> prompt0 = {3, 11, 27, 45};
+    const std::vector<int> prompt1 = {7, 23, 41, 79};
+    const int acc_seq[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+    constexpr int kTotalGen = 38;  // 1 prefill + 1 warmup + sum_{k=0..7}(k+1) = 38
+
+    auto run_ref = [&](int slot, const std::vector<int>& pr, int total_n,
+                       const NcSamplingParams* sp, uint64_t seed,
+                       std::vector<int>& out_gen, std::vector<float>* out_post_lg, int* out_post_gid) -> bool {
+        out_gen.clear();
+        eng_ref.reset_slot(slot);
+        std::mt19937_64 rng(seed);
+        std::vector<float> lg;
+        int gid = 0;
+        if (!eng_ref.forward_tokens_slot(slot, pr.data(), (int)pr.size(),
+                                         sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return false;
+        int tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+        out_gen.push_back(tok);
+        while ((int)out_gen.size() < total_n) {
+            if (!eng_ref.forward_tokens_slot(slot, &tok, 1,
+                                             sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return false;
+            tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+            out_gen.push_back(tok);
+        }
+        if (out_post_lg || out_post_gid) {
+            int pg = 0;
+            std::vector<float> plg;
+            if (!eng_ref.forward_tokens_slot(slot, &tok, 1, true, &plg, &pg, err)) return false;
+            if (out_post_lg) *out_post_lg = std::move(plg);
+            if (out_post_gid) *out_post_gid = pg;
+        }
+        return true;
+    };
+
+    // 1 & 2. Forced acceptance 0..7 of 7 drafts: greedy (mode 0) and sampled with GPU filter (mode 1).
+    const NcSamplingParams sp_samp{0.8f, 1.0f, 0.05f, 0};
+    for (int mode = 0; mode < 2; ++mode) {
+        const NcSamplingParams* sp = (mode == 1) ? &sp_samp : nullptr;
+        const uint64_t seed = 424242ULL + (uint64_t)mode * 999ULL;
+        const char* mtag = (mode == 0) ? "greedy" : "sampled";
+
+        std::vector<int> ref_gen;
+        std::vector<float> ref_post_lg;
+        int ref_post_gid = 0;
+        if (!run_ref(0, prompt0, kTotalGen, sp, seed, ref_gen, &ref_post_lg, &ref_post_gid)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): ref run: %s\n", mtag, err.c_str());
+            return false;
+        }
+        const int ref_pos = eng_ref.slot_pos(0) - 1;  // before post-round logit probe
+
+        int stub_round = 0;
+        auto stub_fn = [&](int /*slot*/, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                           int32_t* drafts, float* probs) {
+            const int want_acc = (stub_round < 8) ? acc_seq[stub_round] : 0;
+            stub_round++;
+            const int next_idx = (int)(pos0 + n_new) - (int)prompt0.size();
+            for (int k = 0; k < max_d; ++k) {
+                const int ridx = next_idx + 1 + k;
+                const int rtok = (ridx >= 0 && ridx < (int)ref_gen.size()) ? ref_gen[(size_t)ridx] : ((k + 3) % V);
+                drafts[k] = (k < want_acc) ? rtok : ((rtok + 1 + k) % V);
+                probs[k] = 0.99f;
+            }
+        };
+        if (!eng_duo.debug_enable_duo_draft_stub(7, stub_fn, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): enable stub: %s\n", mtag, err.c_str());
+            return false;
+        }
+        eng_duo.reset_slot(0);
+        std::mt19937_64 duo_rng(seed);
+        std::vector<float> lg;
+        int gid = 0;
+        if (!eng_duo.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(),
+                                         sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): prefill: %s\n", mtag, err.c_str());
+            return false;
+        }
+        std::vector<int> got_gen;
+        int tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, duo_rng) : gid;
+        got_gen.push_back(tok);
+
+        unsigned seen_acc = 0;
+        for (int r = 0; r < 9; ++r) {
+            std::vector<NcMtpBatchSlot> batch(1);
+            batch[0].slot = 0;
+            batch[0].last_token = tok;
+            batch[0].depth = 7;
+            batch[0].sp = sp;
+            batch[0].rng = sp ? &duo_rng : nullptr;
+            if (!eng_duo.step_mtp_batch(batch, err)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 %s): step r=%d: %s\n", mtag, r, err.c_str());
+                return false;
+            }
+            if (r >= 1) {
+                if (batch[0].drafted != 7 || batch[0].accepted != acc_seq[r - 1]) {
+                    std::fprintf(stderr, "FAIL (one_chat_df2 %s): r=%d drafted=%d (want 7) accepted=%d (want %d)\n",
+                                 mtag, r, batch[0].drafted, batch[0].accepted, acc_seq[r - 1]);
+                    return false;
+                }
+                seen_acc |= (1u << batch[0].accepted);
+            }
+            for (int t : batch[0].out_tokens) got_gen.push_back(t);
+            tok = got_gen.back();
+        }
+        if (seen_acc != 0xFFu) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): seen_acc=0x%x (want 0xff)\n", mtag, seen_acc);
+            return false;
+        }
+        if (got_gen != ref_gen) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): token mismatch (got %zu, ref %zu)\n",
+                         mtag, got_gen.size(), ref_gen.size());
+            return false;
+        }
+        if (eng_duo.slot_pos(0) != ref_pos) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): slot_pos=%d (want %d)\n",
+                         mtag, eng_duo.slot_pos(0), ref_pos);
+            return false;
+        }
+        // Post-last-round full logits probe (also drains the pending launch from round 8).
+        std::vector<float> duo_post_lg;
+        int duo_post_gid = 0;
+        if (!eng_duo.forward_tokens_slot(0, &tok, 1, true, &duo_post_lg, &duo_post_gid, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): post logits: %s\n", mtag, err.c_str());
+            return false;
+        }
+        float max_diff = 0.0f;
+        for (int v = 0; v < V; ++v) max_diff = std::max(max_diff, std::fabs(duo_post_lg[(size_t)v] - ref_post_lg[(size_t)v]));
+        if (duo_post_gid != ref_post_gid || max_diff >= 1e-4f) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 %s): post logits mismatch (gid %d vs %d, max_diff=%.3e)\n",
+                         mtag, duo_post_gid, ref_post_gid, max_diff);
+            return false;
+        }
+    }
+
+    // 3. End of text with a launch pending:
+    //    (a) hitting max_ctx suppresses pre-launch; (b) caller stop with launch pending drains cleanly.
+    {
+        NcEngineOpts o_eot = o_duo;
+        o_eot.max_ctx = (int)prompt0.size() + 4;  // room for 4 decode tokens total
+        NcEngine eng_eot;
+        if (!eng_eot.load(o_eot, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 eot): load: %s\n", err.c_str());
+            return false;
+        }
+        int eot_stub_calls = 0;
+        auto eot_stub = [&](int /*slot*/, int64_t /*pos0*/, int /*n_new*/, int /*anchor*/, int max_d,
+                            int32_t* drafts, float* probs) {
+            eot_stub_calls++;
+            for (int k = 0; k < max_d; ++k) { drafts[k] = (k + 1) % V; probs[k] = 0.99f; }
+        };
+        if (!eng_eot.debug_enable_duo_draft_stub(7, eot_stub, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 eot): enable stub: %s\n", err.c_str());
+            return false;
+        }
+        int tok = 0;
+        if (!eng_eot.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(), false, nullptr, &tok, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 eot): prefill: %s\n", err.c_str());
+            return false;
+        }
+        int calls_before_last = 0;
+        while (eng_eot.slot_pos(0) < o_eot.max_ctx) {
+            calls_before_last = eot_stub_calls;
+            std::vector<NcMtpBatchSlot> batch(1);
+            batch[0].slot = 0;
+            batch[0].last_token = tok;
+            batch[0].depth = 7;
+            if (!eng_eot.step_mtp_batch(batch, err)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 eot): step: %s\n", err.c_str());
+                return false;
+            }
+            tok = batch[0].out_tokens.back();
+        }
+        if (eot_stub_calls != calls_before_last) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 eot): pre-launched at max_ctx (%d -> %d)\n",
+                         calls_before_last, eot_stub_calls);
+            return false;
+        }
+    }
+
+    // 4. Slot switch (2 slots sharing 1 stub drafter), reset_slot, and unload+reload with a launch pending.
+    {
+        std::vector<int> ref0, ref1;
+        if (!run_ref(0, prompt0, 12, nullptr, 0, ref0, nullptr, nullptr) ||
+            !run_ref(1, prompt1, 12, nullptr, 0, ref1, nullptr, nullptr)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 lifecycle): ref runs: %s\n", err.c_str());
+            return false;
+        }
+        NcEngineOpts o_s2 = base;
+        o_s2.max_slots = 2;
+        NcEngine eng_s2;
+        if (!eng_s2.load(o_s2, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 lifecycle): load 2-slot: %s\n", err.c_str());
+            return false;
+        }
+        auto make_life_stub = [&]() -> NcEngine::PipeDraftStubFn {
+            return [&](int slot, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                       int32_t* drafts, float* probs) {
+                const auto& pr = (slot == 0) ? prompt0 : prompt1;
+                const auto& rf = (slot == 0) ? ref0 : ref1;
+                const int next_idx = (int)(pos0 + n_new) - (int)pr.size();
+                for (int k = 0; k < max_d; ++k) {
+                    const int ridx = next_idx + 1 + k;
+                    const int rtok = (ridx >= 0 && ridx < (int)rf.size()) ? rf[(size_t)ridx] : ((k + 5) % V);
+                    drafts[k] = (k < 2) ? rtok : ((rtok + 1 + k) % V);
+                    probs[k] = 0.99f;
+                }
+            };
+        };
+        if (!eng_s2.debug_enable_duo_draft_stub(7, make_life_stub(), err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 lifecycle): enable stub: %s\n", err.c_str());
+            return false;
+        }
+
+        // Prefill both slots, run 2 rounds on slot 0 (leaving a pending launch), switch to slot 1, then back.
+        std::vector<int> got0, got1;
+        int tok0 = 0, tok1 = 0;
+        if (!eng_s2.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(), false, nullptr, &tok0, err) ||
+            !eng_s2.forward_tokens_slot(1, prompt1.data(), (int)prompt1.size(), false, nullptr, &tok1, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 switch): prefill: %s\n", err.c_str());
+            return false;
+        }
+        got0.push_back(tok0);
+        got1.push_back(tok1);
+        auto step_one = [&](NcEngine& eng, int s, int& last_t, std::vector<int>& out) -> bool {
+            std::vector<NcMtpBatchSlot> b(1);
+            b[0].slot = s;
+            b[0].last_token = last_t;
+            b[0].depth = 7;
+            if (!eng.step_mtp_batch(b, err)) return false;
+            for (int t : b[0].out_tokens) out.push_back(t);
+            last_t = out.back();
+            return true;
+        };
+        if (!step_one(eng_s2, 0, tok0, got0) || !step_one(eng_s2, 0, tok0, got0)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 switch): slot0 start: %s\n", err.c_str());
+            return false;
+        }
+        // Launch is pending on slot 0; switch immediately to slot 1 and finish slot 1.
+        while ((int)got1.size() < 12) {
+            if (!step_one(eng_s2, 1, tok1, got1)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 switch): slot1: %s\n", err.c_str());
+                return false;
+            }
+        }
+        // Launch is now pending on slot 1; switch back to slot 0 and finish slot 0.
+        while ((int)got0.size() < 12) {
+            if (!step_one(eng_s2, 0, tok0, got0)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 switch): slot0 resume: %s\n", err.c_str());
+                return false;
+            }
+        }
+        got0.resize(12);
+        got1.resize(12);
+        if (got0 != ref0 || got1 != ref1) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 switch): mismatch after slot switch\n");
+            return false;
+        }
+
+        // Reset with a launch pending on slot 0.
+        eng_s2.reset_slot(0);
+        got0.clear();
+        if (!eng_s2.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(), false, nullptr, &tok0, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 reset): prefill: %s\n", err.c_str());
+            return false;
+        }
+        got0.push_back(tok0);
+        while ((int)got0.size() < 12) {
+            if (!step_one(eng_s2, 0, tok0, got0)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 reset): step: %s\n", err.c_str());
+                return false;
+            }
+        }
+        got0.resize(12);
+        if (got0 != ref0) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 reset): mismatch after reset_slot with pending launch\n");
+            return false;
+        }
+
+        // Unload + reload with a launch pending on slot 0.
+        eng_s2.unload();
+        if (!eng_s2.load(o_duo, err) || !eng_s2.debug_enable_duo_draft_stub(7, make_life_stub(), err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 reload): reload: %s\n", err.c_str());
+            return false;
+        }
+        got0.clear();
+        if (!eng_s2.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(), false, nullptr, &tok0, err)) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 reload): prefill: %s\n", err.c_str());
+            return false;
+        }
+        got0.push_back(tok0);
+        while ((int)got0.size() < 12) {
+            if (!step_one(eng_s2, 0, tok0, got0)) {
+                std::fprintf(stderr, "FAIL (one_chat_df2 reload): step: %s\n", err.c_str());
+                return false;
+            }
+        }
+        got0.resize(12);
+        if (got0 != ref0) {
+            std::fprintf(stderr, "FAIL (one_chat_df2 reload): mismatch after unload+reload\n");
+            return false;
+        }
+    }
+
+    std::printf("  PASS: one-chat DFlash2 stub (0..7 of 7 drafts, greedy & sampled, EOT, switch/reset/reload)\n");
+    return true;
+}
+
+inline bool test_single_card_dflash2_stub(const std::string& model_dir) {
+    // 0. Unit-check single-card NcDraftPace: fast learning, linear interpolation, pause, <2% probe overhead.
+    {
+        NcDraftPace p;
+        p.single_card = true;
+        p.on_new_chat();
+        p.observe(false, 0, 0, 1, nullptr, 0.0, 9.3, false);
+        if (std::fabs(p.est_step_ms(0) - 9.3) > 1e-6) {
+            std::fprintf(stderr, "FAIL (single_df2 pace): T=1 est=%.3f (want 9.3)\n", p.est_step_ms(0));
+            return false;
+        }
+        const float hi_probs[NcDraftPace::kMaxDrafts] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        p.observe(true, 4, 2, 3, hi_probs, 1.5, 15.0, false);
+        if (std::fabs(p.est_step_ms(4) - 15.0) > 1e-6 || std::fabs(p.est_step_ms(2) - 12.15) > 1e-3) {
+            std::fprintf(stderr, "FAIL (single_df2 pace): interp est(4)=%.3f est(2)=%.3f\n",
+                         p.est_step_ms(4), p.est_step_ms(2));
+            return false;
+        }
+        // Losing drafting (slow T>1, 0 accepted) must pause and keep steady-state probing overhead < 2%.
+        NcDraftPace pl;
+        pl.single_card = true;
+        pl.on_new_chat();
+        pl.observe(false, 0, 0, 1, nullptr, 0.0, 9.3, false);
+        const float lo_probs[NcDraftPace::kMaxDrafts] = {0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+        for (int r = 0; r < 32 && pl.should_draft(); ++r) {
+            pl.observe(true, 4, 0, 1, lo_probs, 2.0, 14.0, false);
+        }
+        if (pl.should_draft()) {
+            std::fprintf(stderr, "FAIL (single_df2 pace): did not pause when drafting loses\n");
+            return false;
+        }
+        double total_ms = 0.0;
+        int total_tok = 0;
+        for (int step = 0; step < 3000; ++step) {
+            if (pl.should_draft()) {
+                pl.observe(true, 4, 0, 1, lo_probs, 2.0, 14.0, false);
+                total_ms += 16.0;
+                total_tok += 1;
+            } else {
+                pl.observe(false, 0, 0, 1, nullptr, 0.0, 9.3, false);
+                total_ms += 9.3;
+                total_tok += 1;
+            }
+        }
+        const double overhead = (total_ms / (total_tok * 9.3)) - 1.0;
+        if (overhead >= 0.02) {
+            std::fprintf(stderr, "FAIL (single_df2 pace): probing overhead %.4f >= 0.02\n", overhead);
+            return false;
+        }
+    }
+
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt < 1) {
+        std::printf("[nc_batch_test] SKIP single_card_dflash2_stub: no CUDA GPU available\n");
+        return true;
+    }
+
+    std::printf("[nc_batch_test] single-card DFlash2 stub (0..7 of 7 drafts, greedy & sampled, emit filter, graph 0/1, kvarn65+kvarn5)...\n");
+    std::fflush(stdout);
+
+    const std::vector<int> prompt0 = {3, 11, 27, 45};
+    const int acc_seq[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+    constexpr int kTotalGen = 38;  // 1 prefill + 1 warmup + sum_{k=0..7}(k+1) = 38
+    const NcSamplingParams sp_samp{0.8f, 1.0f, 0.05f, 0};
+
+    for (int cg = 0; cg <= 1; ++cg) {
+        NcEngineOpts o;
+        o.model_dir = model_dir;
+        o.gpu_ids = {0};
+        o.max_slots = 1;
+        o.max_ctx = 128;
+        o.max_chunk = 32;
+        o.vram_reserve_gib = 0.05;
+        o.quiet = true;
+        o.pipeline = false;
+        o.cuda_graph = cg;
+        o.kv_type = NcKvType::KVARN65;
+        o.idx_kv_type = NcIdxKvType::KVARN5;
+
+        NcEngine eng_ref, eng_df2;
+        std::string err;
+        if (!eng_ref.load(o, err) || !eng_df2.load(o, err)) {
+            std::fprintf(stderr, "FAIL (single_df2 cg=%d): load: %s\n", cg, err.c_str());
+            return false;
+        }
+        const int V = eng_ref.config().vocab_size;
+
+        auto run_ref = [&](const NcSamplingParams* sp, uint64_t seed, int total_n, NcEmitFilter* flt,
+                           std::vector<int>& out_gen, std::vector<float>* out_post_lg, int* out_post_gid) -> bool {
+            out_gen.clear();
+            eng_ref.reset_slot(0);
+            std::mt19937_64 rng(seed);
+            std::vector<float> lg;
+            int gid = 0;
+            if (!eng_ref.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(),
+                                             sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return false;
+            int tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+            if (flt) tok = (*flt)(tok);
+            out_gen.push_back(tok);
+            while ((int)out_gen.size() < total_n && (!flt || flt->left > 0)) {
+                if (!eng_ref.forward_tokens_slot(0, &tok, 1,
+                                                 sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return false;
+                tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+                if (flt) tok = (*flt)(tok);
+                out_gen.push_back(tok);
+            }
+            if (out_post_lg || out_post_gid) {
+                int pg = 0;
+                std::vector<float> plg;
+                if (!eng_ref.forward_tokens_slot(0, &tok, 1, true, &plg, &pg, err)) return false;
+                if (out_post_lg) *out_post_lg = std::move(plg);
+                if (out_post_gid) *out_post_gid = pg;
+            }
+            return true;
+        };
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const NcSamplingParams* sp = (mode == 1) ? &sp_samp : nullptr;
+            const uint64_t seed = 515151ULL + (uint64_t)cg * 777ULL + (uint64_t)mode * 999ULL;
+            const char* mtag = (mode == 0) ? "greedy" : "sampled";
+
+            std::vector<int> ref_gen;
+            std::vector<float> ref_post_lg;
+            int ref_post_gid = 0;
+            if (!run_ref(sp, seed, kTotalGen, nullptr, ref_gen, &ref_post_lg, &ref_post_gid)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): ref run: %s\n", cg, mtag, err.c_str());
+                return false;
+            }
+            const int ref_pos = eng_ref.slot_pos(0) - 1;
+
+            int stub_round = 0;
+            auto stub_fn = [&](int /*slot*/, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                               int32_t* drafts, float* probs) {
+                const int want_acc = (stub_round < 8) ? acc_seq[stub_round] : 0;
+                stub_round++;
+                const int next_idx = (int)(pos0 + n_new) - (int)prompt0.size();
+                for (int k = 0; k < max_d; ++k) {
+                    const int ridx = next_idx + 1 + k;
+                    const int rtok = (ridx >= 0 && ridx < (int)ref_gen.size()) ? ref_gen[(size_t)ridx] : ((k + 3) % V);
+                    drafts[k] = (k < want_acc) ? rtok : ((rtok + 1 + k) % V);
+                    probs[k] = 0.99f;
+                }
+            };
+            if (!eng_df2.debug_enable_duo_draft_stub(7, stub_fn, err) || !eng_df2.dflash2_active()) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): enable stub: %s\n", cg, mtag, err.c_str());
+                return false;
+            }
+            eng_df2.reset_slot(0);
+            std::mt19937_64 df2_rng(seed);
+            std::vector<float> lg;
+            int gid = 0;
+            if (!eng_df2.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(),
+                                             sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): prefill: %s\n", cg, mtag, err.c_str());
+                return false;
+            }
+            std::vector<int> got_gen;
+            int tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, df2_rng) : gid;
+            got_gen.push_back(tok);
+
+            unsigned seen_acc = 0;
+            for (int r = 0; r < 9; ++r) {
+                std::vector<NcMtpBatchSlot> batch(1);
+                batch[0].slot = 0;
+                batch[0].last_token = tok;
+                batch[0].depth = 7;
+                batch[0].sp = sp;
+                batch[0].rng = sp ? &df2_rng : nullptr;
+                if (!eng_df2.step_mtp_batch(batch, err)) {
+                    std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): step r=%d: %s\n", cg, mtag, r, err.c_str());
+                    return false;
+                }
+                if (r >= 1) {
+                    if (batch[0].drafted != 7 || batch[0].accepted != acc_seq[r - 1]) {
+                        std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): r=%d drafted=%d accepted=%d (want %d)\n",
+                                     cg, mtag, r, batch[0].drafted, batch[0].accepted, acc_seq[r - 1]);
+                        return false;
+                    }
+                    seen_acc |= (1u << batch[0].accepted);
+                }
+                for (int t : batch[0].out_tokens) got_gen.push_back(t);
+                tok = got_gen.back();
+            }
+            if (seen_acc != 0xFFu || got_gen != ref_gen || eng_df2.slot_pos(0) != ref_pos) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): parity mismatch (seen=0x%x gen=%zu/%zu pos=%d/%d)\n",
+                             cg, mtag, seen_acc, got_gen.size(), ref_gen.size(), eng_df2.slot_pos(0), ref_pos);
+                return false;
+            }
+            std::vector<float> post_lg;
+            int post_gid = 0;
+            if (!eng_df2.forward_tokens_slot(0, &tok, 1, true, &post_lg, &post_gid, err)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): post logits: %s\n", cg, mtag, err.c_str());
+                return false;
+            }
+            float max_diff = 0.0f;
+            for (int v = 0; v < V; ++v) max_diff = std::max(max_diff, std::fabs(post_lg[(size_t)v] - ref_post_lg[(size_t)v]));
+            if (post_gid != ref_post_gid || max_diff >= 1e-4f) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d %s): post logits mismatch (gid %d vs %d, max_diff=%.3e)\n",
+                             cg, mtag, post_gid, ref_post_gid, max_diff);
+                return false;
+            }
+        }
+
+        // NcEmitFilter (thinking guard) parity on 1 card.
+        {
+            const uint64_t fseed = 80808ULL + (uint64_t)cg;
+            int ref_rep = 0, df2_rep = 0;
+            NcEmitFilter ref_flt{[&](int t) { ++ref_rep; return (ref_rep == 3) ? ((t + 5) % V) : t; }, -1, 6};
+            NcEmitFilter df2_flt{[&](int t) { ++df2_rep; return (df2_rep == 3) ? ((t + 5) % V) : t; }, -1, 6};
+            std::vector<int> ref_fgen, got_fgen;
+            if (!run_ref(&sp_samp, fseed, 16, &ref_flt, ref_fgen, nullptr, nullptr)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d filter): ref run: %s\n", cg, err.c_str());
+                return false;
+            }
+            auto fstub = [&](int /*slot*/, int64_t pos0, int n_new, int /*anchor*/, int max_d,
+                             int32_t* drafts, float* probs) {
+                const int next_idx = (int)(pos0 + n_new) - (int)prompt0.size();
+                for (int k = 0; k < max_d; ++k) {
+                    const int ridx = next_idx + 1 + k;
+                    drafts[k] = (ridx >= 0 && ridx < (int)ref_fgen.size()) ? ref_fgen[(size_t)ridx] : 1;
+                    probs[k] = 0.99f;
+                }
+            };
+            if (!eng_df2.debug_enable_duo_draft_stub(7, fstub, err)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d filter): enable stub: %s\n", cg, err.c_str());
+                return false;
+            }
+            eng_df2.reset_slot(0);
+            std::mt19937_64 frng(fseed);
+            std::vector<float> lg;
+            if (!eng_df2.forward_tokens_slot(0, prompt0.data(), (int)prompt0.size(), true, &lg, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d filter): prefill: %s\n", cg, err.c_str());
+                return false;
+            }
+            int tok = df2_flt(nc_sample_logits(lg.data(), (int)lg.size(), sp_samp, frng));
+            got_fgen.push_back(tok);
+            while (df2_flt.left > 0 && (int)got_fgen.size() < 16) {
+                std::vector<NcMtpBatchSlot> batch(1);
+                batch[0].slot = 0;
+                batch[0].last_token = tok;
+                batch[0].depth = 7;
+                batch[0].sp = &sp_samp;
+                batch[0].rng = &frng;
+                batch[0].filter = &df2_flt;
+                if (!eng_df2.step_mtp_batch(batch, err)) {
+                    std::fprintf(stderr, "FAIL (single_df2 cg=%d filter): step: %s\n", cg, err.c_str());
+                    return false;
+                }
+                for (int t : batch[0].out_tokens) got_fgen.push_back(t);
+                tok = got_fgen.back();
+            }
+            if (got_fgen != ref_fgen || df2_flt.left != ref_flt.left) {
+                std::fprintf(stderr, "FAIL (single_df2 cg=%d filter): mismatch (got %zu vs ref %zu, left %d vs %d)\n",
+                             cg, got_fgen.size(), ref_fgen.size(), df2_flt.left, ref_flt.left);
+                return false;
+            }
+        }
+        if (cg == 1 && eng_df2.stats().cuda_graph_replays == 0) {
+            std::fprintf(stderr, "FAIL (single_df2 cg=1): expected cuda_graph_replays > 0\n");
+            return false;
+        }
+    }
+
+    std::printf("  PASS: single-card DFlash2 stub (pace, 0..7 of 7 drafts, greedy/sampled/filter, graph 0/1, kvarn65+kvarn5)\n");
+    return true;
+}
+
+inline bool test_single_card_dflash2_taps(const std::string& model_dir) {
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt < 1) {
+        std::printf("[nc_batch_test] SKIP single_card_dflash2_taps: no CUDA GPU available\n");
+        return true;
+    }
+
+    std::printf("[nc_batch_test] single-card DFlash2 tap parity (T=1 graph vs eager, T=4 graph vs eager vs 4xT=1, T>8 no capture)...\n");
+    std::fflush(stdout);
+
+    NcEngineOpts o_eager;
+    o_eager.model_dir = model_dir;
+    o_eager.gpu_ids = {0};
+    o_eager.max_slots = 1;
+    o_eager.max_ctx = 128;
+    o_eager.max_chunk = 32;
+    o_eager.vram_reserve_gib = 0.05;
+    o_eager.quiet = true;
+    o_eager.pipeline = false;
+    o_eager.cuda_graph = 0;
+    o_eager.kv_type = NcKvType::KVARN65;
+    o_eager.idx_kv_type = NcIdxKvType::KVARN5;
+
+    NcEngineOpts o_graph = o_eager;
+    o_graph.cuda_graph = 1;
+
+    NcEngine eng_eager, eng_graph;
+    std::string err;
+    if (!eng_eager.load(o_eager, err) || !eng_graph.load(o_graph, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps): load: %s\n", err.c_str());
+        return false;
+    }
+
+    // Tap every block (GDP+Dense, GDP+MoE, DSA_MQA) + final readout.
+    std::vector<int> tap_blocks;
+    for (int b = 0; b < eng_eager.config().num_blocks(); ++b) tap_blocks.push_back(b);
+    if (!eng_eager.debug_enable_single_taps(tap_blocks, err) ||
+        !eng_graph.debug_enable_single_taps(tap_blocks, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps): enable taps: %s\n", err.c_str());
+        return false;
+    }
+
+    const int n_taps = (int)tap_blocks.size() + 1;
+    const int H = eng_eager.config().dim;
+    const size_t row_elems = (size_t)n_taps * (size_t)H;
+    const std::vector<int> prefix = {5, 13, 29, 61};
+    const std::vector<int> step_toks = {17, 31, 47, 73};
+
+    // 1. T=1 eager vs T=1 graph (4 steps so graph captures and replays multiple times).
+    int g0 = 0, g1 = 0;
+    if (!eng_eager.forward_tokens_slot(0, prefix.data(), (int)prefix.size(), false, nullptr, &g0, err) ||
+        !eng_graph.forward_tokens_slot(0, prefix.data(), (int)prefix.size(), false, nullptr, &g1, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps): prefix: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> seq_eager_taps;
+    seq_eager_taps.reserve(step_toks.size() * row_elems);
+    for (int t : step_toks) {
+        if (!eng_eager.forward_tokens_slot(0, &t, 1, false, nullptr, &g0, err) ||
+            !eng_graph.forward_tokens_slot(0, &t, 1, false, nullptr, &g1, err)) {
+            std::fprintf(stderr, "FAIL (single_df2 taps T=1): step: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<float> te, tg;
+        if (!eng_eager.debug_read_single_taps(1, te, err) || !eng_graph.debug_read_single_taps(1, tg, err)) {
+            std::fprintf(stderr, "FAIL (single_df2 taps T=1): read: %s\n", err.c_str());
+            return false;
+        }
+        float max_d = 0.0f;
+        for (size_t i = 0; i < row_elems; ++i) max_d = std::max(max_d, std::fabs(te[i] - tg[i]));
+        if (max_d >= 1e-5f) {
+            std::fprintf(stderr, "FAIL (single_df2 taps T=1): graph vs eager max_diff=%.3e\n", max_d);
+            return false;
+        }
+        for (int ti = 0; ti < n_taps; ++ti) {
+            float tap_max = 0.0f;
+            for (int h = 0; h < H; ++h) tap_max = std::max(tap_max, std::fabs(te[(size_t)ti * (size_t)H + (size_t)h]));
+            if (tap_max <= 1e-6f) {
+                std::fprintf(stderr, "FAIL (single_df2 taps T=1): tap %d is zero\n", ti);
+                return false;
+            }
+        }
+        seq_eager_taps.insert(seq_eager_taps.end(), te.begin(), te.end());
+    }
+    if (eng_graph.stats().cuda_graph_replays == 0) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=1): expected cuda_graph_replays > 0\n");
+        return false;
+    }
+
+    // 2. T=4 eager vs T=4 graph vs 4x T=1 eager rows.
+    eng_eager.reset_slot(0);
+    eng_graph.reset_slot(0);
+    if (!eng_eager.forward_tokens_slot(0, prefix.data(), (int)prefix.size(), false, nullptr, &g0, err) ||
+        !eng_graph.forward_tokens_slot(0, prefix.data(), (int)prefix.size(), false, nullptr, &g1, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=4): prefix: %s\n", err.c_str());
+        return false;
+    }
+    if (!eng_eager.forward_tokens_slot(0, step_toks.data(), (int)step_toks.size(), false, nullptr, &g0, err) ||
+        !eng_graph.forward_tokens_slot(0, step_toks.data(), (int)step_toks.size(), false, nullptr, &g1, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=4): pass: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> t4_eager, t4_graph;
+    if (!eng_eager.debug_read_single_taps(4, t4_eager, err) || !eng_graph.debug_read_single_taps(4, t4_graph, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=4): read: %s\n", err.c_str());
+        return false;
+    }
+    float max_g4 = 0.0f, max_seq = 0.0f;
+    for (size_t i = 0; i < 4 * row_elems; ++i) {
+        max_g4  = std::max(max_g4,  std::fabs(t4_eager[i] - t4_graph[i]));
+        max_seq = std::max(max_seq, std::fabs(t4_eager[i] - seq_eager_taps[i]));
+    }
+    if (max_g4 >= 1e-5f || max_seq >= 1e-4f) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=4): graph_diff=%.3e seq_diff=%.3e\n", max_g4, max_seq);
+        return false;
+    }
+
+    float row_diff = 0.0f;
+    for (size_t i = 0; i < row_elems; ++i) row_diff = std::max(row_diff, std::fabs(t4_eager[i] - t4_eager[row_elems + i]));
+    if (row_diff <= 1e-6f) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T=4): rows 0 and 1 are equal\n");
+        return false;
+    }
+
+    // 3. Long prompt (T=10 > 8) must NOT overwrite taps, and disabling taps must not alias the capture_taps graph key.
+    std::vector<float> saved_row0;
+    if (!eng_graph.debug_read_single_taps(1, saved_row0, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T>8): save: %s\n", err.c_str());
+        return false;
+    }
+    const std::vector<int> long_prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    eng_graph.reset_slot(0);
+    if (!eng_graph.forward_tokens_slot(0, long_prompt.data(), (int)long_prompt.size(), false, nullptr, &g1, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T>8): forward: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> after_long;
+    if (!eng_graph.debug_read_single_taps(1, after_long, err) || after_long != saved_row0) {
+        std::fprintf(stderr, "FAIL (single_df2 taps T>8): long prompt overwrote tap buffer\n");
+        return false;
+    }
+    if (!eng_graph.debug_enable_single_taps({}, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps off): disable: %s\n", err.c_str());
+        return false;
+    }
+    int tok_off = 19;
+    if (!eng_graph.forward_tokens_slot(0, &tok_off, 1, false, nullptr, &g1, err)) {
+        std::fprintf(stderr, "FAIL (single_df2 taps off): forward: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> after_off;
+    if (!eng_graph.debug_read_single_taps(1, after_off, err) || after_off != saved_row0) {
+        std::fprintf(stderr, "FAIL (single_df2 taps off): disabled T=1 step aliased capture_taps graph key\n");
+        return false;
+    }
+
+    std::printf("  PASS: single-card DFlash2 tap parity (T=1 graph/eager, T=4 graph/eager/seq, T>8 & key isolation)\n");
+    return true;
+}
+
+
 inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
     bool two_phys = false;
     const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
@@ -7007,7 +8628,7 @@ inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
     o_ref.model_dir = model_dir;
     o_ref.gpu_ids = gids;
     o_ref.split_block = 2;
-    o_ref.max_ctx = 64;
+    o_ref.max_ctx = 1024;
     o_ref.max_slots = 4;
     o_ref.max_chunk = 32;
     o_ref.kv_resident = 16;
@@ -7027,13 +8648,21 @@ inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
         return false;
     }
 
+    // The prompts end just before the first pinned piece of host memory is full, so the chats need the next piece
+    // while they write in the pipeline.
+    const NcKvResidentStats kv0 = eng_pipe.kv_resident_stats(0);
+    const int piece = kv0.lazy ? kv0.chunk_rows : 16;
+    if (piece + 16 > o_pipe.max_ctx) {
+        std::fprintf(stderr, "FAIL (pipeline_kv_error): piece of %d rows does not fit the test context\n", piece);
+        return false;
+    }
     std::vector<pipe_test_detail::ChatState> cp(4), cr(4);
     for (int c = 0; c < 4; ++c) {
         cp[(size_t)c].slot = c;
         cp[(size_t)c].max_tokens = 8;
         cp[(size_t)c].sampled = (c >= 2);
         cp[(size_t)c].rng.seed(7777ULL + (uint64_t)c * 131ULL);
-        for (int j = 0; j < 12 + c; ++j) {
+        for (int j = 0; j < piece - 4 + c; ++j) {
             cp[(size_t)c].prompt.push_back(3 + ((c * 29 + j * 5) % 115));
         }
         cr[(size_t)c] = cp[(size_t)c];
@@ -7045,6 +8674,23 @@ inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
     for (int c = 0; c < 4; ++c) {
         if (cp[(size_t)c].gen != cr[(size_t)c].gen) {
             std::fprintf(stderr, "FAIL (pipeline_kv_error part A): chat %d mismatch\n", c);
+            return false;
+        }
+        // Cards that can read ordinary memory give the right result without pinning too, only slower: compare the size.
+        const uint64_t pin_p = eng_pipe.kv_resident_stats(c).pinned_bytes, pin_r = eng_ref.kv_resident_stats(c).pinned_bytes;
+        if (kv0.lazy && pin_p != pin_r) {
+            std::fprintf(stderr, "FAIL (pipeline_kv_error part A): chat %d has %llu pinned bytes, expected %llu\n",
+                         c, (unsigned long long)pin_p, (unsigned long long)pin_r);
+            return false;
+        }
+        // The next turn repeats prompt and answer: the pipeline must know all of it, like the ordinary path.
+        std::vector<int> turn = cp[(size_t)c].prompt;
+        turn.insert(turn.end(), cp[(size_t)c].gen.begin(), cp[(size_t)c].gen.end());
+        const int kept_p = eng_pipe.reuse_prefix_slot(c, turn.data(), (int)turn.size(), err);
+        const int kept_r = eng_ref.reuse_prefix_slot(c, turn.data(), (int)turn.size(), err);
+        if (kept_p != kept_r || kept_p <= (int)cp[(size_t)c].prompt.size()) {
+            std::fprintf(stderr, "FAIL (pipeline_kv_error part A): chat %d keeps %d rows for its next turn, expected %d\n",
+                         c, kept_p, kept_r);
             return false;
         }
     }
@@ -7221,48 +8867,6 @@ inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
     }
 
     std::printf("  PASS: pipeline + MoE/DSA + kv-resident lazy + kvarn65 + kv-idx q8 + runtime failure recovery\n");
-    return true;
-}
-
-// A prompt in several pieces on two cards, card 1 late: piece k + 1 must not overwrite piece k before card 1 has it.
-inline bool test_prompt_pieces_late_card1(const std::string& model_dir) {
-    bool two_phys = false;
-    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
-    if (gids.empty()) {
-        std::printf("[nc_batch_test] SKIP prompt_pieces_late_card1: no CUDA GPU available\n");
-        return true;
-    }
-    NcEngineOpts opts;
-    opts.model_dir = model_dir;
-    opts.gpu_ids = gids;
-    opts.split_block = 1;
-    opts.max_ctx = 512;
-    opts.max_slots = 2;
-    opts.max_chunk = 64;
-    opts.quiet = true;
-    NcEngine eng;
-    std::string err;
-    if (!eng.load(opts, err)) {
-        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): load: %s\n", err.c_str());
-        return false;
-    }
-    const int V = eng.config().vocab_size;
-    std::vector<int> toks(64 * 6);
-    for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int)((i * 13 + 5) % (size_t)(V - 2));
-    std::vector<float> want, got;
-    for (int late = 0; late < 2; ++late) {
-        eng.debug_set_streams_in_delay_ms(late ? 8 : 0);
-        eng.reset_slot(0);
-        if (!eng.forward_tokens(toks.data(), (int)toks.size(), true, late ? &got : &want, nullptr, err)) {
-            std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): forward: %s\n", err.c_str());
-            return false;
-        }
-    }
-    if (want != got) {
-        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): a late card 1 changed the result\n");
-        return false;
-    }
-    std::printf("[nc_batch_test] PASS prompt_pieces_late_card1 (%s)\n", two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
     return true;
 }
 
@@ -9392,6 +10996,4897 @@ inline bool test_picture_mid_prompt_checkpoint_reuse(const std::string& model_di
     return true;
 }
 
+inline bool save_slot_to_chat_store_for_test(NcEngine& eng, int slot, NcChatStore& store,
+                                             bool force_ssd, NcChatSaveResult& out_res, std::string& err) {
+    const int cur_pos = eng.slot_pos(slot);
+    const int mtp_pos = eng.slot_mtp_pos(slot);
+    const int trunk_complete = (cur_pos / kNcChatGroupRows) * kNcChatGroupRows;
+    const int mtp_complete = (mtp_pos / kNcChatGroupRows) * kNcChatGroupRows;
+
+    std::vector<NcSlotSegRef> keep_trunk, keep_mtp;
+    int export_trunk_from = 0, export_mtp_from = 0;
+    store.plan_slot_export(eng.slot_saved_trunk_segs(slot), trunk_complete, keep_trunk, export_trunk_from);
+    if (eng.placement().mtp_loaded) {
+        store.plan_slot_export(eng.slot_saved_mtp_segs(slot), mtp_complete, keep_mtp, export_mtp_from);
+    }
+
+    std::shared_ptr<NcKvSegmentData> new_trunk_seg;
+    if (trunk_complete > export_trunk_from) {
+        new_trunk_seg = std::make_shared<NcKvSegmentData>();
+        if (!eng.export_slot_segment(slot, false, export_trunk_from, trunk_complete, *new_trunk_seg, err)) {
+            return false;
+        }
+    }
+    std::shared_ptr<NcKvSegmentData> new_mtp_seg;
+    if (eng.placement().mtp_loaded && mtp_complete > export_mtp_from) {
+        new_mtp_seg = std::make_shared<NcKvSegmentData>();
+        if (!eng.export_slot_segment(slot, true, export_mtp_from, mtp_complete, *new_mtp_seg, err)) {
+            return false;
+        }
+    }
+
+    auto tail = std::make_shared<NcKvTailData>();
+    if (!eng.export_slot_tail(slot, trunk_complete, mtp_complete, *tail, err)) return false;
+
+    std::vector<NcExportedCheckpoint> ckpts;
+    if (!eng.export_slot_checkpoints(slot, ckpts, err)) return false;
+
+    NcChatSaveInput in;
+    in.parent_chat_id = eng.slot_chat_id(slot);
+    in.cur_pos = cur_pos;
+    in.mtp_pos = mtp_pos;
+    in.tokens = eng.slot_tokens(slot);
+    in.mtp_tokens = eng.slot_mtp_tokens(slot);
+    in.reused_trunk_segs = std::move(keep_trunk);
+    in.new_trunk_seg = std::move(new_trunk_seg);
+    in.reused_mtp_segs = std::move(keep_mtp);
+    in.new_mtp_seg = std::move(new_mtp_seg);
+    in.checkpoints = std::move(ckpts);
+    in.tail = std::move(tail);
+    in.force_ssd = force_ssd;
+
+    out_res = store.save_chat(in);
+    if (!out_res.saved) {
+        err = "save_chat returned saved=false";
+        return false;
+    }
+    eng.set_slot_store_binding(slot, out_res.chat_id, out_res.saved_trunk_rows, out_res.trunk_segs,
+                               out_res.saved_mtp_rows, out_res.mtp_segs);
+    for (const auto& pp : out_res.ckpt_part_ids) {
+        eng.mark_slot_checkpoint_part_id(slot, pp.first, pp.second);
+    }
+    return true;
+}
+
+inline bool test_chat_store_parity_case(const std::string& model_dir, NcKvType kv_type,
+                                        int kv_resident, bool with_mtp,
+                                        int prompt_len, bool test_earlier_ckpt,
+                                        bool restore_other_slot, bool restart_fresh_engine,
+                                        NcIdxKvType idx_type = NcIdxKvType::BF16) {
+    using namespace batch_test_detail;
+    const std::string kv_label = std::string(kv_type_label(kv_type)) + "_idx-" + nc_idx_kv_type_name(idx_type);
+    const char* kv_name = kv_label.c_str();
+    std::printf("[nc_batch_test] Chat store parity (kv=%s res=%d mtp=%d plen=%d ckpt=%d other_slot=%d restart=%d)...\n",
+                kv_name, kv_resident, (int)with_mtp, prompt_len,
+                (int)test_earlier_ckpt, (int)restore_other_slot, (int)restart_fresh_engine);
+
+    namespace fs = std::filesystem;
+    const std::string tag = std::string("nc_chat_store_parity_") + kv_name + "_" +
+                            std::to_string(kv_resident) + "_" + std::to_string((int)with_mtp) + "_" +
+                            std::to_string(prompt_len) + "_" + std::to_string((int)test_earlier_ckpt) + "_" +
+                            std::to_string((int)restore_other_slot) + "_" + std::to_string((int)restart_fresh_engine) +
+                            "_" + std::to_string(current_pid());
+    TempDirGuard store_guard{(fs::temp_directory_path() / tag).string()};
+
+    std::vector<int> prompt((size_t)prompt_len);
+    for (int i = 0; i < prompt_len; ++i) {
+        prompt[(size_t)i] = 1 + ((i * 11 + 7) % 120);
+    }
+    const int ckpt_pos = prompt_len > 512 ? 250 : std::min(prompt_len - 16, 135);
+    const std::vector<int> branch_tail = {41, 42, 43, 44};
+    std::vector<int> branch_prompt(prompt.begin(), prompt.begin() + ckpt_pos);
+    branch_prompt.insert(branch_prompt.end(), branch_tail.begin(), branch_tail.end());
+
+    std::vector<int> noise_prompt(144);
+    for (int i = 0; i < (int)noise_prompt.size(); ++i) {
+        noise_prompt[(size_t)i] = 1 + ((i * 23 + 91) % 120);
+    }
+
+    auto make_opts = [&](int max_slots) {
+        NcEngineOpts opts;
+        opts.model_dir = model_dir;
+        opts.max_ctx = std::max(320, prompt_len + 40);
+        opts.max_chunk = 64;
+        opts.kv_type = kv_type;
+        opts.idx_kv_type = idx_type;
+        opts.max_slots = max_slots;
+        opts.kv_resident = kv_resident;
+        opts.load_mtp = with_mtp;
+        opts.mtp_depth = 2;
+        opts.mtp_adaptive = false;
+        opts.gpu_ids = {0};
+        opts.quiet = true;
+        return opts;
+    };
+
+    // 1. Reference never-parked run.
+    std::vector<std::vector<float>> ref_logits;
+    std::vector<int> ref_mtp_out;
+    {
+        NcEngine ref_eng;
+        std::string err;
+        if (!ref_eng.load(make_opts(1), err)) {
+            std::fprintf(stderr, "FAIL (chat_store): ref load: %s\n", err.c_str());
+            return false;
+        }
+        const std::vector<int>& ref_in = test_earlier_ckpt ? branch_prompt : prompt;
+        std::vector<float> lg;
+        int cur_tok = 0;
+        // Read in the same pieces as the restored run: a 4-token piece rounds differently from a larger one (sm_75).
+        const int ref_cut = test_earlier_ckpt ? ckpt_pos : 0;
+        // A checkpoint behind the uncompressed groups comes back from the packed ones, so the reference goes back in its slot too.
+        const bool ref_rewind = test_earlier_ckpt && prompt_len > 512;
+        if (ref_rewind &&
+            (!ref_eng.forward_tokens_slot(0, prompt.data(), ckpt_pos, false, nullptr, nullptr, err) ||
+             !ref_eng.save_prefix_checkpoint_slot(0) ||
+             !ref_eng.forward_tokens_slot(0, prompt.data() + ckpt_pos, prompt_len - ckpt_pos, false, nullptr, nullptr, err) ||
+             !ref_eng.rewind_slot(0, ckpt_pos, err))) {
+            std::fprintf(stderr, "FAIL (chat_store): ref rewind: %s\n", err.c_str());
+            return false;
+        }
+        if ((!ref_rewind && ref_cut > 0 && !ref_eng.forward_tokens_slot(0, ref_in.data(), ref_cut, false, nullptr, nullptr, err)) ||
+            !ref_eng.forward_tokens_slot(0, ref_in.data() + ref_cut, (int)ref_in.size() - ref_cut, true, &lg, &cur_tok, err)) {
+            std::fprintf(stderr, "FAIL (chat_store): ref prefill: %s\n", err.c_str());
+            return false;
+        }
+        ref_logits.push_back(std::move(lg));
+        for (int step = 0; step < 4; ++step) {
+            std::vector<float> step_lg;
+            if (!ref_eng.forward_tokens_slot(0, &cur_tok, 1, true, &step_lg, &cur_tok, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): ref decode: %s\n", err.c_str());
+                return false;
+            }
+            ref_logits.push_back(std::move(step_lg));
+        }
+        if (with_mtp) {
+            for (int step = 0; step < 2; ++step) {
+                std::vector<int> step_out;
+                if (!ref_eng.step_mtp_greedy(cur_tok, 2, step_out, err) || step_out.empty()) {
+                    std::fprintf(stderr, "FAIL (chat_store): ref mtp: %s\n", err.c_str());
+                    return false;
+                }
+                ref_mtp_out.insert(ref_mtp_out.end(), step_out.begin(), step_out.end());
+                cur_tok = step_out.back();
+            }
+        }
+    }
+
+    // 2. Run on engine 1, save to NcChatStore, overwrite slots, restore, decode.
+    std::string fp;
+    {
+        NcEngine eng1;
+        std::string err;
+        if (!eng1.load(make_opts(restore_other_slot ? 2 : 1), err)) {
+            std::fprintf(stderr, "FAIL (chat_store): eng1 load: %s\n", err.c_str());
+            return false;
+        }
+        fp = eng1.chat_model_fingerprint();
+
+        NcChatStoreConfig scfg;
+        scfg.chat_dir = store_guard.path;
+        scfg.fingerprint = fp;
+        scfg.ram_budget_bytes = restart_fresh_engine ? 0 : (64ULL * 1024ULL * 1024ULL);
+        scfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+        scfg.min_tokens = 64;
+        scfg.min_ssd_delta = 64;
+        scfg.min_seg_rows = 128;
+        scfg.quiet = true;
+
+        NcChatStore store1;
+        if (!store1.init(scfg, err)) {
+            std::fprintf(stderr, "FAIL (chat_store): store1 init: %s\n", err.c_str());
+            return false;
+        }
+
+        int cur_tok = 0;
+        if (test_earlier_ckpt) {
+            if (!eng1.forward_tokens_slot(0, prompt.data(), ckpt_pos, false, nullptr, nullptr, err) ||
+                !eng1.save_prefix_checkpoint_slot(0) ||
+                !eng1.forward_tokens_slot(0, prompt.data() + ckpt_pos, prompt_len - ckpt_pos,
+                                          false, nullptr, &cur_tok, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): eng1 prefill+ckpt: %s\n", err.c_str());
+                return false;
+            }
+        } else {
+            if (!eng1.forward_tokens_slot(0, prompt.data(), prompt_len, false, nullptr, &cur_tok, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): eng1 prefill: %s\n", err.c_str());
+                return false;
+            }
+        }
+        // Always save a checkpoint at live end as well.
+        if (!eng1.save_prefix_checkpoint_slot(0)) {
+            std::fprintf(stderr, "FAIL (chat_store): save_prefix_checkpoint_slot failed\n");
+            return false;
+        }
+
+        NcChatSaveResult sres;
+        if (!save_slot_to_chat_store_for_test(eng1, 0, store1, /*force_ssd=*/restart_fresh_engine, sres, err)) {
+            std::fprintf(stderr, "FAIL (chat_store): save slot 0: %s\n", err.c_str());
+            return false;
+        }
+        store1.wait_for_writes();
+
+        if (!restart_fresh_engine) {
+            // Reset and overwrite slot(s) with another chat.
+            const int dst_slot = restore_other_slot ? 1 : 0;
+            eng1.reset_slot(0);
+            if (!eng1.forward_tokens_slot(0, noise_prompt.data(), (int)noise_prompt.size(), false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): overwrite slot 0: %s\n", err.c_str());
+                return false;
+            }
+            if (restore_other_slot) {
+                eng1.reset_slot(1);
+                if (!eng1.forward_tokens_slot(1, noise_prompt.data(), (int)noise_prompt.size(), false, nullptr, nullptr, err)) {
+                    std::fprintf(stderr, "FAIL (chat_store): overwrite slot 1: %s\n", err.c_str());
+                    return false;
+                }
+            }
+
+            std::vector<int> query = test_earlier_ckpt ? branch_prompt : prompt;
+            if (!test_earlier_ckpt) query.push_back(cur_tok);
+            const NcChatMatch m = store1.find_best_match(query.data(), (int)query.size(), with_mtp);
+            const int expected_match = test_earlier_ckpt ? ckpt_pos : prompt_len;
+            if (m.chat_id == 0 || m.matched_pos != expected_match) {
+                std::fprintf(stderr, "FAIL (chat_store): match expected %d, got chat=%llu pos=%d\n",
+                             expected_match, (unsigned long long)m.chat_id, m.matched_pos);
+                return false;
+            }
+            NcSlotRestorePlan plan;
+            if (!store1.load_restore_plan(m.chat_id, m.ckpt_part_id, with_mtp, plan, err) ||
+                !eng1.import_slot_state(dst_slot, plan, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): restore into slot %d: %s\n", dst_slot, err.c_str());
+                return false;
+            }
+
+            std::vector<std::vector<float>> got_logits;
+            int got_tok = cur_tok;
+            if (test_earlier_ckpt) {
+                std::vector<float> lg;
+                if (!eng1.forward_tokens_slot(dst_slot, branch_tail.data(), (int)branch_tail.size(),
+                                              true, &lg, &got_tok, err)) {
+                    std::fprintf(stderr, "FAIL (chat_store): branch tail prefill: %s\n", err.c_str());
+                    return false;
+                }
+                got_logits.push_back(std::move(lg));
+            } else {
+                // Re-verify the last token via checkpoint or decode directly from restored live end.
+                // Live end already holds `prompt`, so feed `cur_tok` for the 4 decode steps; compare against ref_logits[1..4].
+                got_logits.push_back(ref_logits[0]);
+            }
+            for (int step = 0; step < 4; ++step) {
+                std::vector<float> step_lg;
+                if (!eng1.forward_tokens_slot(dst_slot, &got_tok, 1, true, &step_lg, &got_tok, err)) {
+                    std::fprintf(stderr, "FAIL (chat_store): restored decode: %s\n", err.c_str());
+                    return false;
+                }
+                got_logits.push_back(std::move(step_lg));
+            }
+            for (size_t k = 0; k < ref_logits.size(); ++k) {
+                if (!logits_bit_identical(ref_logits[k], got_logits[k])) {
+                    std::fprintf(stderr, "FAIL (chat_store): step %zu logits differ (max_diff=%.6g)\n",
+                                 k, max_abs_diff(ref_logits[k], got_logits[k]));
+                    return false;
+                }
+            }
+            if (with_mtp) {
+                std::vector<int> got_mtp_out;
+                int mtok = got_tok;
+                for (int step = 0; step < 2; ++step) {
+                    std::vector<int> step_out;
+                    if (!eng1.step_mtp_greedy(mtok, 2, step_out, err) || step_out.empty()) {
+                        std::fprintf(stderr, "FAIL (chat_store): restored mtp: %s\n", err.c_str());
+                        return false;
+                    }
+                    got_mtp_out.insert(got_mtp_out.end(), step_out.begin(), step_out.end());
+                    mtok = step_out.back();
+                }
+                if (got_mtp_out != ref_mtp_out) {
+                    std::fprintf(stderr, "FAIL (chat_store): restored MTP tokens differ\n");
+                    return false;
+                }
+            }
+            store1.shutdown(5000);
+            std::printf("[nc_batch_test]   PASS: chat store parity\n");
+            return true;
+        }
+        store1.shutdown(5000);
+    }
+
+    // 3. Fresh NcEngine + fresh NcChatStore restart from SSD files.
+    {
+        NcEngine eng2;
+        std::string err;
+        if (!eng2.load(make_opts(1), err)) {
+            std::fprintf(stderr, "FAIL (chat_store): eng2 load: %s\n", err.c_str());
+            return false;
+        }
+        NcChatStoreConfig scfg;
+        scfg.chat_dir = store_guard.path;
+        scfg.fingerprint = eng2.chat_model_fingerprint();
+        scfg.ram_budget_bytes = 0;
+        scfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+        scfg.min_tokens = 64;
+        scfg.min_ssd_delta = 64;
+        scfg.min_seg_rows = 128;
+        scfg.quiet = true;
+
+        NcChatStore store2;
+        if (!store2.init(scfg, err) || !store2.ssd_active()) {
+            std::fprintf(stderr, "FAIL (chat_store): store2 restart init: %s\n", err.c_str());
+            return false;
+        }
+
+        std::vector<int> q_restart = prompt;
+        q_restart.push_back(1);
+        const NcChatMatch m = store2.find_best_match(q_restart.data(), (int)q_restart.size(), with_mtp);
+        if (m.chat_id == 0 || m.matched_pos != prompt_len) {
+            std::fprintf(stderr, "FAIL (chat_store): restart match expected %d, got chat=%llu pos=%d\n",
+                         prompt_len, (unsigned long long)m.chat_id, m.matched_pos);
+            return false;
+        }
+        NcSlotRestorePlan plan;
+        if (!store2.load_restore_plan(m.chat_id, m.ckpt_part_id, with_mtp, plan, err) ||
+            !eng2.import_slot_state(0, plan, err)) {
+            std::fprintf(stderr, "FAIL (chat_store): restart restore: %s\n", err.c_str());
+            return false;
+        }
+        // Greedy token from ref_logits[0] is the token that follows `prompt`.
+        int got_tok = (int)(std::max_element(ref_logits[0].begin(), ref_logits[0].end()) - ref_logits[0].begin());
+        for (int step = 0; step < 4; ++step) {
+            std::vector<float> step_lg;
+            if (!eng2.forward_tokens_slot(0, &got_tok, 1, true, &step_lg, &got_tok, err)) {
+                std::fprintf(stderr, "FAIL (chat_store): restart decode: %s\n", err.c_str());
+                return false;
+            }
+            if (!logits_bit_identical(ref_logits[(size_t)step + 1], step_lg)) {
+                std::fprintf(stderr, "FAIL (chat_store): restart step %d logits differ (max_diff=%.6g)\n",
+                             step + 1, max_abs_diff(ref_logits[(size_t)step + 1], step_lg));
+                return false;
+            }
+        }
+        store2.shutdown(5000);
+    }
+
+    std::printf("[nc_batch_test]   PASS: chat store parity (fresh engine restart)\n");
+    return true;
+}
+
+// A saved chat goes back to a checkpoint, goes on differently and is saved again: the second file must not keep rows of the first text.
+inline bool test_chat_store_diverge_case(const std::string& model_dir, NcKvType kv_type, int kv_resident, bool with_mtp,
+                                         NcIdxKvType idx_type) {
+    using namespace batch_test_detail;
+    std::printf("[nc_batch_test] Chat store diverge (kv=%s idx=%s res=%d mtp=%d)...\n",
+                kv_type_label(kv_type), nc_idx_kv_type_name(idx_type), kv_resident, (int)with_mtp);
+    const int ckpt_pos = 135;
+    std::vector<int> first(300), second(200), noise(400);
+    for (size_t i = 0; i < first.size(); ++i) first[i] = 1 + (int)((i * 11 + 7) % 120);
+    for (size_t i = 0; i < second.size(); ++i) second[i] = 1 + (int)((i * 29 + 53) % 120);
+    for (size_t i = 0; i < noise.size(); ++i) noise[i] = 1 + (int)((i * 23 + 91) % 120);
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.max_ctx = 448;
+    opts.max_chunk = 64;
+    opts.kv_type = kv_type;
+    opts.idx_kv_type = idx_type;
+    opts.kv_resident = kv_resident;
+    opts.load_mtp = with_mtp;
+    opts.mtp_depth = 2;
+    opts.mtp_adaptive = false;
+    opts.gpu_ids = {0};
+    opts.quiet = true;
+
+    std::string err;
+    auto fail = [&](const char* what) {
+        std::fprintf(stderr, "FAIL (chat_store diverge): %s: %s\n", what, err.c_str());
+        return false;
+    };
+    NcEngine eng;
+    if (!eng.load(opts, err)) return fail("load");
+    NcChatStoreConfig scfg;
+    scfg.fingerprint = eng.chat_model_fingerprint();
+    scfg.ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    scfg.min_tokens = 64;
+    scfg.min_ssd_delta = 64;
+    scfg.min_seg_rows = 128;
+    scfg.quiet = true;
+    NcChatStore store;
+    if (!store.init(scfg, err)) return fail("store init");
+
+    auto decode = [&](int tok, std::vector<std::vector<float>>& logits, std::vector<int>& mtp_out) {
+        for (int step = 0; step < 4; ++step) {
+            std::vector<float> lg;
+            if (!eng.forward_tokens_slot(0, &tok, 1, true, &lg, &tok, err)) return false;
+            logits.push_back(std::move(lg));
+        }
+        for (int step = 0; with_mtp && step < 2; ++step) {
+            std::vector<int> out;
+            if (!eng.step_mtp_greedy(tok, 2, out, err) || out.empty()) return false;
+            mtp_out.insert(mtp_out.end(), out.begin(), out.end());
+            tok = out.back();
+        }
+        return true;
+    };
+
+    int next_tok = 0;
+    NcChatSaveResult sres;
+    if (!eng.forward_tokens_slot(0, first.data(), ckpt_pos, false, nullptr, nullptr, err) ||
+        !eng.save_prefix_checkpoint_slot(0) ||
+        !eng.forward_tokens_slot(0, first.data() + ckpt_pos, (int)first.size() - ckpt_pos, false, nullptr, nullptr, err) ||
+        !eng.save_prefix_checkpoint_slot(0) ||
+        !save_slot_to_chat_store_for_test(eng, 0, store, false, sres, err)) return fail("first save");
+    if (!eng.rewind_slot(0, ckpt_pos, err) ||
+        !eng.forward_tokens_slot(0, second.data(), (int)second.size(), false, nullptr, &next_tok, err) ||
+        !eng.save_prefix_checkpoint_slot(0) ||
+        !save_slot_to_chat_store_for_test(eng, 0, store, false, sres, err)) return fail("second save");
+
+    // A drafter with stale rows still gives the same tokens (the model checks them), so compare its rows themselves.
+    const int mtp_rows = with_mtp ? (eng.slot_mtp_pos(0) / kNcChatGroupRows) * kNcChatGroupRows : 0;
+    NcKvSegmentData want_rows, got_rows;
+    if (with_mtp && (mtp_rows <= 128 || !eng.export_slot_segment(0, true, 0, mtp_rows, want_rows, err))) return fail("MTP rows");
+
+    std::vector<std::vector<float>> want, got;
+    std::vector<int> want_mtp, got_mtp;
+    if (!decode(next_tok, want, want_mtp)) return fail("decode before restore");
+
+    eng.reset_slot(0);
+    if (!eng.forward_tokens_slot(0, noise.data(), (int)noise.size(), false, nullptr, nullptr, err)) return fail("overwrite");
+    std::vector<int> query(first.begin(), first.begin() + ckpt_pos);
+    query.insert(query.end(), second.begin(), second.end());
+    query.push_back(next_tok);
+    const NcChatMatch m = store.find_best_match(query.data(), (int)query.size(), with_mtp);
+    if (m.chat_id == 0 || m.matched_pos != ckpt_pos + (int)second.size()) return fail("match");
+    NcSlotRestorePlan plan;
+    if (!store.load_restore_plan(m.chat_id, m.ckpt_part_id, with_mtp, plan, err) ||
+        !eng.import_slot_state(0, plan, err)) return fail("restore");
+    if (with_mtp && (!eng.export_slot_segment(0, true, 0, mtp_rows, got_rows, err) ||
+                     chat_store_detail::serialize_segment(want_rows) != chat_store_detail::serialize_segment(got_rows))) {
+        return fail("MTP rows differ after restore");
+    }
+    if (!decode(next_tok, got, got_mtp)) return fail("decode after restore");
+    for (size_t k = 0; k < want.size(); ++k) {
+        if (!logits_bit_identical(want[k], got[k])) {
+            std::fprintf(stderr, "FAIL (chat_store diverge): step %zu logits differ (max_diff=%.6g)\n", k, max_abs_diff(want[k], got[k]));
+            return false;
+        }
+    }
+    if (want_mtp != got_mtp) return fail("MTP tokens differ");
+    std::printf("[nc_batch_test]   PASS: chat store diverge\n");
+    return true;
+}
+
+inline bool test_chat_store_cuda_suite(const std::string& model_dir, const std::string& mtp_model_dir) {
+    bool ok = true;
+    // Live end mid-KVarN-group (140 = 128 + 12) across bf16, q8_0, kvarn65, with and without --kv-resident.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::BF16,    0,  false, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::Q8_0,    0,  false, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::BF16,    12, false, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::Q8_0,    12, false, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 140, false, false, false);
+    // Live end at exact 128-row group border (256).
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 256, false, false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 256, false, false, false);
+    // Restore to earlier checkpoint.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::BF16,    0,  false, 155, true,  false, false);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 155, true,  false, false);
+    // Restore into another slot.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 140, false, true,  false);
+    // Restore from SSD files into a fresh NcEngine instance.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 140, false, false, true);
+    for (int res : {0, 12}) {
+        ok = ok && test_chat_store_diverge_case(model_dir, NcKvType::BF16, res, false, NcIdxKvType::BF16);
+        ok = ok && test_chat_store_diverge_case(model_dir, NcKvType::KVARN65, res, false, NcIdxKvType::BF16);
+    }
+    ok = ok && test_chat_store_diverge_case(mtp_model_dir, NcKvType::BF16, 0, true, NcIdxKvType::BF16);
+    // With MTP loaded.
+    ok = ok && test_chat_store_parity_case(mtp_model_dir, NcKvType::BF16,    0,  true, 140, false, false, false);
+    ok = ok && test_chat_store_parity_case(mtp_model_dir, NcKvType::KVARN65, 12, true, 140, false, false, false);
+#if !defined(STRATA_USE_HIP)
+    // 8-bit and 5-bit search index: open group, group border, earlier checkpoint in an open and in a packed group,
+    // another slot, fresh engine, MTP.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 140, false, false, true, NcIdxKvType::Q8);
+    const NcIdxKvType k5 = NcIdxKvType::KVARN5;
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::BF16,    0,  false, 140, false, false, false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 140, false, false, false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 256, false, false, false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 155, true,  false, false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 300, true,  false, false, k5);
+    // The checkpoint's group left the uncompressed stage: it has to come back from the packed group.
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 600, true,  false, false, k5);
+    ok = ok && test_chat_store_diverge_case(model_dir, NcKvType::KVARN65, 12, false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 0,  false, 140, false, true,  false, k5);
+    ok = ok && test_chat_store_parity_case(model_dir, NcKvType::KVARN65, 12, false, 140, false, false, true,  k5);
+    ok = ok && test_chat_store_parity_case(mtp_model_dir, NcKvType::KVARN65, 12, true, 140, false, false, false, k5);
+#endif
+    return ok;
+}
+
+
+// ============================================================================
+// Two-card single-chat duo mode tests
+// ============================================================================
+namespace duo_test_detail {
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVar(const char* env_name, const char* val) : name(env_name) {
+        const char* cur = std::getenv(name.c_str());
+        if (cur) { had_old = true; old_val = cur; }
+        set(val);
+    }
+    ~ScopedEnvVar() {
+        if (had_old) set(old_val.c_str());
+        else unset();
+    }
+    void set(const char* v) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v) setenv(name.c_str(), v, 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+    void unset() const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), "");
+#else
+        unsetenv(name.c_str());
+#endif
+    }
+};
+
+struct ScopedDuoEnv : ScopedEnvVar {
+    explicit ScopedDuoEnv(const char* val) : ScopedEnvVar("STRATA_NC_DUO", val) {}
+};
+
+// 4-block synthetic NemoChonk model ("ME*EM-*") covering all 4 block kinds in duo mode:
+// Block 0 (GPU 0): GDP + MoE, Block 1 (GPU 0): DSA + MoE (exercises 1-way Swap 1 + 4-slot ring),
+// Block 2 (GPU 1): GDP + Dense (exercises row-split path), Block 3 (GPU 1): DSA mixer-only.
+inline bool create_mini_duo_model(const std::string& dir, bool f32_router_test = false, bool q4k_tq2t_geom = false,
+                                  int vocab = 128) {
+    using namespace batch_test_detail;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+
+    const int H = 256;
+    const int head_dim = 256;
+    const int n_heads = 2;
+    const int n_kv_heads = 1;
+    const int hidden_dim = 512;
+    const int dsa_topk = 8;
+    const int dsa_n_heads = 2;
+    const int dsa_head_dim = 128;
+    const int gdp_n_qk = 2;
+    const int gdp_n_v = 2;
+    const int gdp_qk_d = 128;
+    const int gdp_v_d = 64;
+    const int gdp_hh = 3;
+    const int E = 4;
+    const int L = q4k_tq2t_geom ? 256 : 64;
+    const int I = q4k_tq2t_geom ? 256 : 128;
+
+    {
+        std::ofstream pf(dir + "/params.json");
+        if (!pf) return false;
+        pf << "{\n"
+           << "  \"dim\": " << H << ",\n"
+           << "  \"n_layers\": 7,\n"
+           << "  \"head_dim\": " << head_dim << ",\n"
+           << "  \"hidden_dim\": " << hidden_dim << ",\n"
+           << "  \"n_heads\": " << n_heads << ",\n"
+           << "  \"n_kv_heads\": " << n_kv_heads << ",\n"
+           << "  \"norm_eps\": 1e-5,\n"
+           << "  \"vocab_size\": " << vocab << ",\n"
+           << "  \"tied_embeddings\": false,\n"
+           << "  \"max_position_embeddings\": 1024,\n"
+           << "  \"hybrid_layer_pattern\": \"ME*EM-*\",\n"
+           << "  \"squared_relu_tanh_clamp_scale\": 8.0,\n"
+           << "  \"unemb_logits_in_fp32\": true,\n"
+           << "  \"dsa\": {\"topk\": " << dsa_topk << ", \"n_heads\": " << dsa_n_heads
+           << ", \"head_dim\": " << dsa_head_dim << ", \"norm_eps\": 1e-5, \"sharing\": \"mqa\"},\n"
+           << "  \"gdp\": {\"n_qk_heads\": " << gdp_n_qk << ", \"n_v_heads\": " << gdp_n_v
+           << ", \"qk_head_dim\": " << gdp_qk_d << ", \"v_head_dim\": " << gdp_v_d
+           << ", \"conv_kernel_size\": 4, \"num_householder\": " << gdp_hh << "},\n"
+           << "  \"residual\": {\"wide_residual\": {\"num_residuals\": 3, \"retention\": {\"max_forget\": 0.5}}},\n"
+           << "  \"moe\": {\"num_experts\": " << E << ", \"num_experts_per_tok\": 2, \"expert_latent_dim\": " << L
+           << ", \"expert_hidden_dim\": " << I << ", \"routed_scale\": 1.0, \"use_load_balancing_bias\": true}\n"
+           << "}\n";
+    }
+
+    NcConfig parsed_cfg;
+    std::string cfg_err;
+    if (!parse_nc_config(dir + "/params.json", parsed_cfg, cfg_err) ||
+        parsed_cfg.blocks.size() != 4 || parsed_cfg.num_moe_layers != 2 || parsed_cfg.num_dsa_layers != 2) {
+        std::fprintf(stderr, "FAIL: mini duo model config invalid: %s (blocks=%zu moe=%d dsa=%d)\n",
+                     cfg_err.c_str(), parsed_cfg.blocks.size(), parsed_cfg.num_moe_layers, parsed_cfg.num_dsa_layers);
+        return false;
+    }
+
+    MiniStWriter w;
+    uint64_t rng = 0xD007208071ACE551ULL;
+    auto add_wide = [&](const std::string& pref) {
+        w.add_f32(pref + ".reader.read_logit", {3}, {0.5f, -0.2f, 0.1f});
+        w.add_f32(pref + ".writer.write_logit", {3}, {0.4f, 0.1f, -0.3f});
+        w.add_f32(pref + ".writer.discount.retention_logit", {3}, {1.0f, 0.5f, 0.2f});
+    };
+    auto add_gdp = [&](int sublayer) {
+        const std::string p = "layers." + std::to_string(sublayer);
+        const std::string ap = p + ".attention";
+        const int q_dim = gdp_n_qk * gdp_qk_d;
+        const int k_dim = gdp_n_qk * gdp_qk_d * gdp_hh;
+        const int v_dim = gdp_n_v * gdp_v_d * gdp_hh;
+        const int o_dim = gdp_n_v * gdp_v_d;
+        w.add_bf16(p + ".attention_norm.weight", {H}, rng, 0.05f, 1.0f);
+        add_wide(p + ".attention_connection");
+        w.add_bf16(ap + ".wq.weight", {q_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".wk.weight", {k_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".wv.weight", {v_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".wo_gate.weight", {o_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".w_decay.weight", {gdp_n_v, H}, rng, 0.08f);
+        w.add_bf16(ap + ".w_beta.weight", {gdp_n_v * gdp_hh, H}, rng, 0.08f);
+        w.add_bf16(ap + ".q_conv1d.weight", {q_dim, 1, 4}, rng, 0.10f);
+        w.add_bf16(ap + ".k_conv1d.weight", {k_dim, 1, 4}, rng, 0.10f);
+        w.add_bf16(ap + ".v_conv1d.weight", {v_dim, 1, 4}, rng, 0.10f);
+        w.add_f32(ap + ".decay.A_log", {gdp_n_v}, {-0.5f, -0.3f});
+        w.add_f32(ap + ".decay.dt_bias", {gdp_n_v}, {0.1f, 0.2f});
+        w.add_bf16(ap + ".o_norm.weight", {o_dim}, rng, 0.05f, 1.0f);
+        w.add_bf16(ap + ".wo.weight", {H, o_dim}, rng, 0.08f);
+    };
+    auto add_moe = [&](int sublayer, bool f32_gate_exact_bf16 = false, bool f32_gate_nonzero_lo = false) {
+        const std::string p = "layers." + std::to_string(sublayer);
+        w.add_bf16(p + ".ffn_norm.weight", {H}, rng, 0.05f, 1.0f);
+        add_wide(p + ".ffn_connection");
+        w.add_f32(p + ".shortcut_moe_reader.read_logit", {3}, {0.3f, 0.2f, -0.1f});
+        w.add_bf16(p + ".shortcut_moe_pre_norm.weight", {H}, rng, 0.05f, 1.0f);
+        if (f32_gate_exact_bf16 || f32_gate_nonzero_lo) {
+            std::vector<float> gv((size_t)E * (size_t)H);
+            for (size_t i = 0; i < gv.size(); ++i) {
+                const uint32_t r16 = (uint32_t)det_u8(rng) | ((uint32_t)det_u8(rng) << 8);
+                float v = (((float)r16 / 32767.5f) - 1.0f) * 0.08f;
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                u &= 0xFFFF0000u;
+                if (f32_gate_nonzero_lo && i == 0) u |= 0x00001234u;
+                std::memcpy(&gv[i], &u, 4);
+            }
+            w.add_f32(p + ".gate.weight", {E, H}, gv);
+        } else {
+            w.add_bf16(p + ".gate.weight", {E, H}, rng, 0.08f);
+        }
+        w.add_f32(p + ".router_biases", {E}, std::vector<float>((size_t)E, 0.0f));
+        w.add_bf16(p + ".routed_expert_down_proj.weight", {L, H}, rng, 0.08f);
+        w.add_bf16(p + ".routed_expert_norm.weight", {L}, rng, 0.05f, 1.0f);
+        w.add_bf16(p + ".routed_expert_up_proj.weight", {H, L}, rng, 0.08f);
+        w.add_bf16(p + ".shared_experts.w1.weight", {I, H}, rng, 0.06f);
+        w.add_bf16(p + ".shared_experts.w2.weight", {H, I}, rng, 0.06f);
+        const size_t w1_p_nb = (size_t)I * (size_t)(L / 2);
+        const size_t w1_s_nb = (size_t)I * (size_t)(L / 32);
+        const size_t w2_p_nb = (size_t)L * (size_t)(I / 2);
+        const size_t w2_s_nb = (size_t)L * (size_t)(I / 32);
+        for (int e = 0; e < E; ++e) {
+            const std::string ep = p + ".experts." + std::to_string(e);
+            std::vector<uint8_t> w1p(w1_p_nb), w1s(w1_s_nb, 123u);
+            std::vector<uint8_t> w2p(w2_p_nb), w2s(w2_s_nb, 123u);
+            for (size_t k = 0; k < w1_p_nb; ++k) w1p[k] = det_u8(rng);
+            for (size_t k = 0; k < w2_p_nb; ++k) w2p[k] = det_u8(rng);
+            w.add_u8(ep + ".w1.weight", {I, L / 2}, w1p);
+            w.add_u8(ep + ".w1.weight_scale", {I, L / 32}, w1s);
+            w.add_u8(ep + ".w2.weight", {L, I / 2}, w2p);
+            w.add_u8(ep + ".w2.weight_scale", {L, I / 32}, w2s);
+        }
+    };
+    auto add_dsa = [&](int sublayer) {
+        const std::string p = "layers." + std::to_string(sublayer);
+        const std::string ap = p + ".attention";
+        const int q_dim = n_heads * head_dim;
+        const int kv_dim = n_kv_heads * head_dim;
+        const int idx_q_dim = dsa_n_heads * dsa_head_dim;
+        const int idx_k_dim = dsa_head_dim;
+        w.add_bf16(p + ".attention_norm.weight", {H}, rng, 0.05f, 1.0f);
+        add_wide(p + ".attention_connection");
+        w.add_bf16(ap + ".wq.weight", {q_dim, H}, rng, 0.07f);
+        w.add_bf16(ap + ".wk.weight", {kv_dim, H}, rng, 0.07f);
+        w.add_bf16(ap + ".wv.weight", {kv_dim, H}, rng, 0.07f);
+        w.add_bf16(ap + ".wo.weight", {H, q_dim}, rng, 0.07f);
+        w.add_bf16(ap + ".indexer.q_input_norm.weight", {H}, rng, 0.05f, 1.0f);
+        w.add_bf16(ap + ".indexer.q_input_norm.bias", {H}, rng, 0.02f);
+        w.add_bf16(ap + ".indexer.wq_b.weight", {idx_q_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".indexer.wk.weight", {idx_k_dim, H}, rng, 0.08f);
+        w.add_bf16(ap + ".indexer.k_norm.weight", {idx_k_dim}, rng, 0.05f, 1.0f);
+        w.add_bf16(ap + ".indexer.k_norm.bias", {idx_k_dim}, rng, 0.02f);
+        w.add_bf16(ap + ".indexer.weights_proj.weight", {dsa_n_heads, H}, rng, 0.08f);
+    };
+    auto add_dense = [&](int sublayer) {
+        const std::string p = "layers." + std::to_string(sublayer);
+        w.add_bf16(p + ".ffn_norm.weight", {H}, rng, 0.05f, 1.0f);
+        add_wide(p + ".ffn_connection");
+        w.add_bf16(p + ".ffn.ffn.w1.weight", {hidden_dim, H}, rng, 0.06f);
+        w.add_bf16(p + ".ffn.ffn.w2.weight", {H, hidden_dim}, rng, 0.06f);
+    };
+
+    w.add_bf16("tok_embeddings.weight", {vocab, H}, rng, 0.25f);
+    add_gdp(0);   add_moe(0, f32_router_test, false);  // Block 0: GDP + MoE
+    add_dsa(2);   add_moe(2, false, f32_router_test);  // Block 1: DSA + MoE
+    add_gdp(4);   add_dense(5);  // Block 2: GDP + Dense
+    add_dsa(6);                  // Block 3: DSA mixer-only
+    w.add_f32("wide_residual_readout.read_logit", {3}, {0.3f, -0.1f, 0.2f});
+    w.add_bf16("norm.weight", {H}, rng, 0.05f, 1.0f);
+    w.add_bf16("output.weight", {vocab, H}, rng, 0.08f);
+    return w.write(dir + "/consolidated.safetensors");
+}
+
+inline bool logits_bit_equal(const std::vector<float>& a, const std::vector<float>& b,
+                             const char* tag, int step) {
+    if (a.size() != b.size()) {
+        std::fprintf(stderr, "FAIL (%s step %d): logit size mismatch (%zu vs %zu)\n",
+                     tag, step, a.size(), b.size());
+        return false;
+    }
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+        size_t first = 0;
+        for (; first < a.size(); ++first) {
+            uint32_t ua = 0, ub = 0;
+            std::memcpy(&ua, &a[first], 4);
+            std::memcpy(&ub, &b[first], 4);
+            if (ua != ub) break;
+        }
+        std::fprintf(stderr, "FAIL (%s step %d): logits not bit-identical at idx %zu (%.8g vs %.8g)\n",
+                     tag, step, first, a[first], b[first]);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace duo_test_detail
+
+// A prompt in several pieces on two cards, card 1 late: piece k + 1 must not overwrite piece k before card 1 has it.
+inline bool test_prompt_pieces_late_card1(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP prompt_pieces_late_card1: no CUDA GPU available\n");
+        return true;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 512;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+    NcEngine eng;
+    std::string err;
+    if (!eng.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): load: %s\n", err.c_str());
+        return false;
+    }
+    const int V = eng.config().vocab_size;
+    std::vector<int> toks(64 * 6);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int)((i * 13 + 5) % (size_t)(V - 2));
+    std::vector<float> want, got;
+    for (int late = 0; late < 2; ++late) {
+        eng.debug_set_streams_in_delay_ms(late ? 8 : 0);
+        eng.reset_slot(0);
+        if (!eng.forward_tokens(toks.data(), (int)toks.size(), true, late ? &got : &want, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): forward: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (want != got) {
+        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): a late card 1 changed the result\n");
+        return false;
+    }
+    std::printf("[nc_batch_test] PASS prompt_pieces_late_card1 (%s)\n", two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+    return true;
+}
+
+// 1. Duo vs normal bit-identical logits for 64 tokens from pos 0, pos 2040..2060 (sparse start), and after prefill (T=1 & T=3),
+//    covering GDP+MoE, DSA+MoE (1-way Swap 1), GDP+Dense (including forced row-split), and DSA mixer-only.
+inline bool test_duo_bit_identical_logits(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_bit_identical_logits: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo bit-identical logits (all block kinds, row-split, pos 0 & 2040, T=1 & T=3, %s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 2200;
+    opts.max_slots = 2;
+    opts.max_chunk = 256;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_logits): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_logits): duo load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (eng_ref.duo_active() || !eng_duo.duo_active()) {
+        std::fprintf(stderr, "FAIL (duo_logits): unexpected duo_active (ref=%d duo=%d)\n",
+                     (int)eng_ref.duo_active(), (int)eng_duo.duo_active());
+        return false;
+    }
+
+    const int V = eng_ref.config().vocab_size;
+    auto run_seq = [&](const char* tag, int prefill_len, int step_T, int total_tokens) -> bool {
+        eng_ref.reset_slot(0);
+        eng_duo.reset_slot(0);
+        const uint64_t duo_before = eng_duo.stats().duo_steps;
+        if (prefill_len > 0) {
+            std::vector<int> pf((size_t)prefill_len);
+            for (int i = 0; i < prefill_len; ++i) pf[(size_t)i] = 1 + ((i * 13 + 5) % (V - 2));
+            if (!eng_ref.forward_tokens(pf.data(), prefill_len, false, nullptr, nullptr, err) ||
+                !eng_duo.forward_tokens(pf.data(), prefill_len, false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (%s): prefill(%d): %s\n", tag, prefill_len, err.c_str());
+                return false;
+            }
+        }
+        int done = 0;
+        int step = 0;
+        while (done < total_tokens) {
+            const int T = std::min(step_T, total_tokens - done);
+            std::vector<int> toks((size_t)T);
+            for (int j = 0; j < T; ++j) toks[(size_t)j] = 1 + (((prefill_len + done + j) * 17 + 3) % (V - 2));
+            std::vector<float> l_ref, l_duo;
+            int g_ref = -1, g_duo = -1;
+            if (!eng_ref.forward_tokens(toks.data(), T, true, &l_ref, &g_ref, err) ||
+                !eng_duo.forward_tokens(toks.data(), T, true, &l_duo, &g_duo, err)) {
+                std::fprintf(stderr, "FAIL (%s step %d): forward: %s\n", tag, step, err.c_str());
+                return false;
+            }
+            if (!duo_test_detail::logits_bit_equal(l_duo, l_ref, tag, step)) return false;
+            if (g_duo != g_ref) {
+                std::fprintf(stderr, "FAIL (%s step %d): greedy mismatch (%d vs %d)\n", tag, step, g_duo, g_ref);
+                return false;
+            }
+            done += T;
+            ++step;
+        }
+        const uint64_t expected_duo = (prefill_len > 0) ? (uint64_t)step : (uint64_t)std::max(0, step - 1);
+        const uint64_t got_duo = eng_duo.stats().duo_steps - duo_before;
+        if (got_duo != expected_duo || eng_ref.stats().duo_steps != 0) {
+            std::fprintf(stderr, "FAIL (%s): duo_steps=%llu (expected %llu, ref=%llu)\n",
+                         tag, (unsigned long long)got_duo, (unsigned long long)expected_duo,
+                         (unsigned long long)eng_ref.stats().duo_steps);
+            return false;
+        }
+        return true;
+    };
+
+    if (!run_seq("duo_pos0_T1", 0, 1, 64)) return false;
+    if (!run_seq("duo_pos0_T3", 0, 3, 64)) return false;
+    if (!run_seq("duo_pf32_T1", 32, 1, 64)) return false;
+    if (!run_seq("duo_pf32_T3", 32, 3, 64)) return false;
+    if (!run_seq("duo_pos2040_T1", 2040, 1, 64)) return false;
+    if (!run_seq("duo_pos2040_T3", 2040, 3, 64)) return false;
+
+    // Exercise k_duo_swap_split_bf16 (row-split path on Dense w1/w2 and GDP w_fused_in)
+    {
+        duo_test_detail::ScopedEnvVar split_env("STRATA_NC_DUO_FORCE_SPLIT", "1");
+        if (!run_seq("duo_split_pf8_T1", 8, 1, 12)) return false;
+        if (!run_seq("duo_split_pf8_T3", 8, 3, 12)) return false;
+    }
+
+    if (eng_duo.debug_duo_mirrored_dsa_count() <= 0 || eng_duo.stats().duo_mirrored_dsa_blocks == 0) {
+        std::fprintf(stderr, "FAIL (duo_logits): mirrored DSA+MoE did not run (mirrored_cnt=%d counter=%llu)\n",
+                     eng_duo.debug_duo_mirrored_dsa_count(),
+                     (unsigned long long)eng_duo.stats().duo_mirrored_dsa_blocks);
+        return false;
+    }
+
+    // Same model with mirror budget forced to 0: falls back to unmirrored 2-swap DSA+MoE and stays bit-identical.
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        duo_test_detail::ScopedEnvVar cap_env("STRATA_NC_DUO_MIRROR_MAX_BYTES", "0");
+        NcEngine eng_nomir;
+        if (!eng_nomir.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_nomir): load: %s\n", err.c_str());
+            return false;
+        }
+        if (!eng_nomir.duo_active() || eng_nomir.debug_duo_mirrored_dsa_count() != 0) {
+            std::fprintf(stderr, "FAIL (duo_nomir): active=%d mirrored_cnt=%d (expected 1, 0)\n",
+                         (int)eng_nomir.duo_active(), eng_nomir.debug_duo_mirrored_dsa_count());
+            return false;
+        }
+        for (int step_T : {1, 3}) {
+            eng_ref.reset_slot(0);
+            eng_nomir.reset_slot(0);
+            std::vector<int> pf = {3, 7, 11, 19, 23, 29};
+            if (!eng_ref.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+                !eng_nomir.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (duo_nomir T=%d): prefill: %s\n", step_T, err.c_str());
+                return false;
+            }
+            for (int s = 0; s < 4; ++s) {
+                std::vector<int> toks((size_t)step_T);
+                for (int j = 0; j < step_T; ++j) toks[(size_t)j] = 1 + ((s * 7 + j * 5 + 11) % (V - 2));
+                std::vector<float> lr, ln;
+                int gr = -1, gn = -1;
+                if (!eng_ref.forward_tokens(toks.data(), step_T, true, &lr, &gr, err) ||
+                    !eng_nomir.forward_tokens(toks.data(), step_T, true, &ln, &gn, err)) {
+                    std::fprintf(stderr, "FAIL (duo_nomir T=%d s=%d): forward: %s\n", step_T, s, err.c_str());
+                    return false;
+                }
+                if (!duo_test_detail::logits_bit_equal(ln, lr, "duo_nomir", s) || gn != gr) return false;
+            }
+        }
+        if (eng_nomir.stats().duo_steps == 0 || eng_nomir.stats().duo_mirrored_dsa_blocks != 0) {
+            std::fprintf(stderr, "FAIL (duo_nomir): duo_steps=%llu mirrored_blocks=%llu\n",
+                         (unsigned long long)eng_nomir.stats().duo_steps,
+                         (unsigned long long)eng_nomir.stats().duo_mirrored_dsa_blocks);
+            return false;
+        }
+    }
+
+    std::printf("[nc_batch_test] PASS duo_bit_identical_logits (duo_steps=%llu, mirrored_dsa_blocks=%llu)\n",
+                (unsigned long long)eng_duo.stats().duo_steps,
+                (unsigned long long)eng_duo.stats().duo_mirrored_dsa_blocks);
+    return true;
+}
+
+// 2. 1 chat in duo -> 2 chats -> 1 chat again + interleaved single-slot turn rule (same tokens as duo off).
+inline bool test_duo_one_two_one_chats(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_one_two_one_chats: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo 1 -> 2 -> 1 chats parity (%s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 4;
+    opts.max_chunk = 64;
+    opts.pipeline = true;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1): duo load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_duo.duo_active()) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1): duo_active() is false\n");
+        return false;
+    }
+
+    int tok0_ref = 7, tok0_duo = 7;
+    int tok1_ref = 19, tok1_duo = 19;
+
+    // Phase A: 1 chat (slot 0) for 8 tokens: step 0 takes normal path, steps 1..7 run duo
+    for (int s = 0; s < 8; ++s) {
+        if (!eng_ref.forward_tokens_slot(0, &tok0_ref, 1, false, nullptr, &tok0_ref, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok0_duo, 1, false, nullptr, &tok0_duo, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase A step %d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (tok0_duo != tok0_ref) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase A step %d): token %d != %d\n", s, tok0_duo, tok0_ref);
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != 7 || !eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase A): duo_steps=%llu (expected 7) gdp_on_helper=%d\n",
+                     (unsigned long long)eng_duo.stats().duo_steps, (int)eng_duo.debug_duo_slot_gdp_on_helper(0));
+        return false;
+    }
+
+    // Phase B: 2 chats together (slot 0 + slot 1) via forward_batch for 8 tokens (0 duo steps)
+    const uint64_t duo_after_a = eng_duo.stats().duo_steps;
+    for (int s = 0; s < 8; ++s) {
+        int out0_r = -1, out1_r = -1, out0_d = -1, out1_d = -1;
+        std::vector<NcBatchItem> b_ref(2), b_duo(2);
+        b_ref[0].slot = 0; b_ref[0].token_ids = &tok0_ref; b_ref[0].count = 1; b_ref[0].out_greedy_id = &out0_r;
+        b_ref[1].slot = 1; b_ref[1].token_ids = &tok1_ref; b_ref[1].count = 1; b_ref[1].out_greedy_id = &out1_r;
+        b_duo[0].slot = 0; b_duo[0].token_ids = &tok0_duo; b_duo[0].count = 1; b_duo[0].out_greedy_id = &out0_d;
+        b_duo[1].slot = 1; b_duo[1].token_ids = &tok1_duo; b_duo[1].count = 1; b_duo[1].out_greedy_id = &out1_d;
+        if (!eng_ref.forward_batch(b_ref, err) || !eng_duo.forward_batch(b_duo, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase B step %d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (out0_d != out0_r || out1_d != out1_r) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase B step %d): (%d,%d) != (%d,%d)\n",
+                         s, out0_d, out1_d, out0_r, out1_r);
+            return false;
+        }
+        tok0_ref = out0_r; tok0_duo = out0_d;
+        tok1_ref = out1_r; tok1_duo = out1_d;
+    }
+    if (eng_duo.stats().duo_steps != duo_after_a || eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase B): duo_steps=%llu gdp_on_helper=%d\n",
+                     (unsigned long long)eng_duo.stats().duo_steps, (int)eng_duo.debug_duo_slot_gdp_on_helper(0));
+        return false;
+    }
+
+    // Phase C: back to 1 chat (slot 0) for 8 tokens: step 0 normal (after batch), steps 1..7 duo
+    // Note: slot 1 still holds tokens (cur_pos > 0), verifying finished/idle chats do NOT disable duo.
+    for (int s = 0; s < 8; ++s) {
+        if (!eng_ref.forward_tokens_slot(0, &tok0_ref, 1, false, nullptr, &tok0_ref, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok0_duo, 1, false, nullptr, &tok0_duo, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase C step %d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (tok0_duo != tok0_ref) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase C step %d): token %d != %d\n", s, tok0_duo, tok0_ref);
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != duo_after_a + 7 || !eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase C): duo_steps=%llu (expected %llu) gdp_on_helper=%d\n",
+                     (unsigned long long)eng_duo.stats().duo_steps,
+                     (unsigned long long)(duo_after_a + 7),
+                     (int)eng_duo.debug_duo_slot_gdp_on_helper(0));
+        return false;
+    }
+
+    // Phase D: single-slot alternation (slot 1 once -> slot 0 once -> slot 0 again)
+    // First token after another slot's step stays on normal path; second consecutive token re-enters duo.
+    const uint64_t duo_after_c = eng_duo.stats().duo_steps;
+    if (!eng_ref.forward_tokens_slot(1, &tok1_ref, 1, false, nullptr, &tok1_ref, err) ||
+        !eng_duo.forward_tokens_slot(1, &tok1_duo, 1, false, nullptr, &tok1_duo, err) ||
+        tok1_duo != tok1_ref || eng_duo.stats().duo_steps != duo_after_c) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase D slot1): duo_steps=%llu err=%s\n",
+                     (unsigned long long)eng_duo.stats().duo_steps, err.c_str());
+        return false;
+    }
+    if (!eng_ref.forward_tokens_slot(0, &tok0_ref, 1, false, nullptr, &tok0_ref, err) ||
+        !eng_duo.forward_tokens_slot(0, &tok0_duo, 1, false, nullptr, &tok0_duo, err) ||
+        tok0_duo != tok0_ref || eng_duo.stats().duo_steps != duo_after_c) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase D slot0 first): duo_steps=%llu err=%s\n",
+                     (unsigned long long)eng_duo.stats().duo_steps, err.c_str());
+        return false;
+    }
+    if (!eng_ref.forward_tokens_slot(0, &tok0_ref, 1, false, nullptr, &tok0_ref, err) ||
+        !eng_duo.forward_tokens_slot(0, &tok0_duo, 1, false, nullptr, &tok0_duo, err) ||
+        tok0_duo != tok0_ref || eng_duo.stats().duo_steps != duo_after_c + 1) {
+        std::fprintf(stderr, "FAIL (duo_1_2_1 phase D slot0 second): duo_steps=%llu err=%s\n",
+                     (unsigned long long)eng_duo.stats().duo_steps, err.c_str());
+        return false;
+    }
+
+    // Phase E: pipe_busy check — while a pipeline Stage-0 is in flight on slot 1, slot 0 must NOT enter duo.
+    if (eng_duo.pipeline_active()) {
+        const uint64_t duo_before_e = eng_duo.stats().duo_steps;
+        int out1_d = -1;
+        std::vector<NcBatchItem> p_items(1);
+        p_items[0].slot = 1;
+        p_items[0].token_ids = &tok1_duo;
+        p_items[0].count = 1;
+        p_items[0].out_greedy_id = &out1_d;
+        if (!eng_duo.pipeline_launch_stage0(p_items, 0, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E launch s0): %s\n", err.c_str());
+            return false;
+        }
+        bool s0_ok = false, s1_ok = false;
+        std::string s0_err, s1_err;
+        eng_duo.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+        if (!s0_ok) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E wait s0): %s\n", s0_err.c_str());
+            return false;
+        }
+        // Now pipe.buf_in_use[0] == true (stage0 done, stage1 not yet drained): step slot 0.
+        if (!eng_ref.forward_tokens_slot(0, &tok0_ref, 1, false, nullptr, &tok0_ref, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok0_duo, 1, false, nullptr, &tok0_duo, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E slot0 while pipe_busy): %s\n", err.c_str());
+            return false;
+        }
+        if (tok0_duo != tok0_ref || eng_duo.stats().duo_steps != duo_before_e) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E pipe_busy): tok %d vs %d, duo_steps %llu vs %llu\n",
+                         tok0_duo, tok0_ref, (unsigned long long)eng_duo.stats().duo_steps,
+                         (unsigned long long)duo_before_e);
+            return false;
+        }
+        // Drain pipeline stage 1 for slot 1.
+        if (!eng_duo.pipeline_launch_stage1(p_items, 0, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E launch s1): %s\n", err.c_str());
+            return false;
+        }
+        eng_duo.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+        if (!s1_ok || !eng_duo.pipeline_collect_logits(p_items, 0, err)) {
+            std::fprintf(stderr, "FAIL (duo_1_2_1 phase E finish s1): %s %s\n", s1_err.c_str(), err.c_str());
+            return false;
+        }
+        // Slot 1's own result isn't compared: pipe.h_bridge[0] aliases h_streams_bridge, so the normal step above
+        // overwrote its hand-over. The server drains the pipeline before any normal step (drain_pipeline()).
+    }
+
+    std::printf("[nc_batch_test] PASS duo_one_two_one_chats (duo_steps=%llu)\n",
+                (unsigned long long)eng_duo.stats().duo_steps);
+    return true;
+}
+
+// 3. Checkpoint, rewind, export/import, and reset taken while in duo mode: same result as duo off.
+inline bool test_duo_checkpoint_rewind_export_reset(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_checkpoint_rewind_export_reset: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo checkpoint/rewind/export/import/reset parity...\n");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) { std::fprintf(stderr, "FAIL (duo_life): ref load: %s\n", err.c_str()); return false; }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) { std::fprintf(stderr, "FAIL (duo_life): duo load: %s\n", err.c_str()); return false; }
+    }
+
+    // Advance 6 tokens one by one (step 0 normal, steps 1..5 duo -> 5 duo steps)
+    for (int t = 1; t <= 6; ++t) {
+        int tok = 3 + t * 5;
+        if (!eng_ref.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (duo_life advance): %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != 5 || !eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (duo_life advance): duo_steps=%llu\n", (unsigned long long)eng_duo.stats().duo_steps);
+        return false;
+    }
+    // Save checkpoint while in duo mode
+    if (!eng_ref.save_prefix_checkpoint_slot(0) || !eng_duo.save_prefix_checkpoint_slot(0)) {
+        std::fprintf(stderr, "FAIL (duo_life): save_prefix_checkpoint_slot\n");
+        return false;
+    }
+    // Advance 4 more tokens in duo mode (last_step_slot == 0 -> all 4 run duo)
+    for (int t = 7; t <= 10; ++t) {
+        int tok = 3 + t * 5;
+        if (!eng_ref.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (duo_life advance2): %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != 9) {
+        std::fprintf(stderr, "FAIL (duo_life advance2): duo_steps=%llu (expected 9)\n",
+                     (unsigned long long)eng_duo.stats().duo_steps);
+        return false;
+    }
+    // Export tail + checkpoints while in duo mode (at pos 10, checkpoint at pos 6)
+    NcKvTailData tail_duo;
+    std::vector<NcExportedCheckpoint> ckpts_duo;
+    if (!eng_duo.export_slot_tail(0, 0, 0, tail_duo, err) ||
+        !eng_duo.export_slot_checkpoints(0, ckpts_duo, err) || ckpts_duo.empty()) {
+        std::fprintf(stderr, "FAIL (duo_life export): %s\n", err.c_str());
+        return false;
+    }
+
+    // Rewind to pos 6 and compare logits on next token (still slot 0 -> runs duo)
+    if (!eng_ref.rewind_slot(0, 6, err) || !eng_duo.rewind_slot(0, 6, err)) {
+        std::fprintf(stderr, "FAIL (duo_life rewind): %s\n", err.c_str());
+        return false;
+    }
+    int next_tok = 41;
+    std::vector<float> l_ref, l_duo;
+    if (!eng_ref.forward_tokens_slot(0, &next_tok, 1, true, &l_ref, nullptr, err) ||
+        !eng_duo.forward_tokens_slot(0, &next_tok, 1, true, &l_duo, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (duo_life after rewind): %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_duo, l_ref, "duo_rewind", 0)) return false;
+    if (eng_duo.stats().duo_steps != 10) {
+        std::fprintf(stderr, "FAIL (duo_life after rewind): duo_steps=%llu (expected 10)\n",
+                     (unsigned long long)eng_duo.stats().duo_steps);
+        return false;
+    }
+
+    // Import exported checkpoint (pos 6) into slot 1 and verify identical logits on next_tok
+    NcSlotRestorePlan plan;
+    plan.target_pos = ckpts_duo[0].pos;
+    plan.target_mtp_pos = ckpts_duo[0].mtp_pos;
+    plan.has_mtp = false;
+    plan.target_ckpt = ckpts_duo[0].data;
+    plan.tail = std::make_shared<NcKvTailData>(tail_duo);
+    if (!eng_duo.import_slot_state(1, plan, err)) {
+        std::fprintf(stderr, "FAIL (duo_life import): %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> l_imp;
+    if (!eng_duo.forward_tokens_slot(1, &next_tok, 1, true, &l_imp, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (duo_life after import): %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_imp, l_ref, "duo_import", 0)) return false;
+
+    // Reset slot 0 while in duo mode and verify fresh pos-0 + pos-1 (duo) logits match ref
+    eng_ref.reset_slot(0);
+    eng_duo.reset_slot(0);
+    const uint64_t duo_before_reset = eng_duo.stats().duo_steps;
+    if (!eng_ref.forward_tokens_slot(0, &next_tok, 1, true, &l_ref, nullptr, err) ||
+        !eng_duo.forward_tokens_slot(0, &next_tok, 1, true, &l_duo, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (duo_life after reset 0): %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_duo, l_ref, "duo_reset_0", 0)) return false;
+    int next_tok2 = 17;
+    if (!eng_ref.forward_tokens_slot(0, &next_tok2, 1, true, &l_ref, nullptr, err) ||
+        !eng_duo.forward_tokens_slot(0, &next_tok2, 1, true, &l_duo, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (duo_life after reset 1): %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_duo, l_ref, "duo_reset_1", 1)) return false;
+    if (eng_duo.stats().duo_steps != duo_before_reset + 1) {
+        std::fprintf(stderr, "FAIL (duo_life after reset): duo_steps=%llu (expected %llu)\n",
+                     (unsigned long long)eng_duo.stats().duo_steps,
+                     (unsigned long long)(duo_before_reset + 1));
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS duo_checkpoint_rewind_export_reset (duo_steps=%llu)\n",
+                (unsigned long long)eng_duo.stats().duo_steps);
+    return true;
+}
+
+// 4. Head merge: min_p filter with candidates on both halves, overflow on either/both halves, NaN on lower half, greedy tie.
+inline bool test_duo_head_merge() {
+    std::printf("[nc_batch_test] duo head merge (both halves, overflow redo, NaN fallback, greedy tie)...\n");
+
+    // 4a. Greedy tie-breaking: exact tie picks smaller id (half 0); strictly greater picks half 1.
+    if (nc_duo_merge_greedy(1000, 42, 5.5f, 10, 5.5f) != 42 ||
+        nc_duo_merge_greedy(1000, 42, 5.5f, 10, 5.51f) != 1010 ||
+        nc_duo_merge_greedy(1000, 42, 5.6f, 10, 5.51f) != 42) {
+        std::fprintf(stderr, "FAIL (duo_head_merge): greedy tie-breaking failed\n");
+        return false;
+    }
+
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+        std::printf("[nc_batch_test] SKIP duo_head_merge GPU checks: no CUDA GPU\n");
+        return true;
+    }
+    cudaSetDevice(0);
+    cudaStream_t st = nullptr;
+    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+
+    constexpr int V0 = 4096;
+    constexpr int V1 = 4096;
+    constexpr int kMaxCand = 1024;
+    const float temp = 1.0f;
+    const float min_p = 0.05f;  // log(0.05) ~= -2.9957
+
+    float *d_l0 = nullptr, *d_l1 = nullptr;
+    float *d_max0 = nullptr, *d_max1 = nullptr;
+    int32_t *d_cnt0 = nullptr, *d_cnt1 = nullptr;
+    float *d_val0 = nullptr, *d_val1 = nullptr;
+    int32_t *d_id0 = nullptr, *d_id1 = nullptr;
+    cudaMalloc(&d_l0, V0 * sizeof(float));
+    cudaMalloc(&d_l1, V1 * sizeof(float));
+    cudaMalloc(&d_max0, 64 * sizeof(float));
+    cudaMalloc(&d_max1, 64 * sizeof(float));
+    cudaMalloc(&d_cnt0, sizeof(int32_t));
+    cudaMalloc(&d_cnt1, sizeof(int32_t));
+    cudaMalloc(&d_val0, kMaxCand * sizeof(float));
+    cudaMalloc(&d_val1, kMaxCand * sizeof(float));
+    cudaMalloc(&d_id0, (kMaxCand + 64) * sizeof(int32_t));
+    cudaMalloc(&d_id1, (kMaxCand + 64) * sizeof(int32_t));
+
+    auto run_gpu_merge = [&](const std::vector<float>& h0, const std::vector<float>& h1,
+                             std::vector<std::pair<float, int>>& out_cands, bool& used_filter,
+                             int& redo_calls) -> bool {
+        redo_calls = 0;
+        cudaMemcpyAsync(d_l0, h0.data(), V0 * sizeof(float), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_l1, h1.data(), V1 * sizeof(float), cudaMemcpyHostToDevice, st);
+        nc_filter_logits_f32(d_l0, V0, temp, min_p, d_max0, d_cnt0, d_val0, d_id0, kMaxCand, st);
+        nc_filter_logits_f32(d_l1, V1, temp, min_p, d_max1, d_cnt1, d_val1, d_id1, kMaxCand, st);
+        float max0 = 0, max1 = 0;
+        int32_t cnt0 = 0, cnt1 = 0;
+        cudaMemcpyAsync(&max0, d_max0, sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(&max1, d_max1, sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(&cnt0, d_cnt0, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(&cnt1, d_cnt1, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+
+        std::vector<float> v0, v1;
+        std::vector<int32_t> i0, i1;
+        if (cnt0 > 0 && cnt0 <= kMaxCand) {
+            v0.resize((size_t)cnt0); i0.resize((size_t)cnt0);
+            cudaMemcpy(v0.data(), d_val0, (size_t)cnt0 * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(i0.data(), d_id0, (size_t)cnt0 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        }
+        if (cnt1 > 0 && cnt1 <= kMaxCand) {
+            v1.resize((size_t)cnt1); i1.resize((size_t)cnt1);
+            cudaMemcpy(v1.data(), d_val1, (size_t)cnt1 * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(i1.data(), d_id1, (size_t)cnt1 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        }
+        auto redo = [&](int half, float gmax, int& ocnt,
+                        std::vector<float>& ovals, std::vector<int32_t>& oids, std::string&) -> bool {
+            ++redo_calls;
+            const float* dl = (half == 0) ? d_l0 : d_l1;
+            int32_t* dc = (half == 0) ? d_cnt0 : d_cnt1;
+            float* dv = (half == 0) ? d_val0 : d_val1;
+            int32_t* di = (half == 0) ? d_id0 : d_id1;
+            nc_filter_logits_given_max_f32(dl, (half == 0) ? V0 : V1, temp, min_p, gmax, dc, dv, di, kMaxCand, st);
+            int32_t c = 0;
+            cudaMemcpyAsync(&c, dc, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+            ocnt = c;
+            ovals.clear(); oids.clear();
+            if (c > 0 && c <= kMaxCand) {
+                ovals.resize((size_t)c); oids.resize((size_t)c);
+                cudaMemcpy(ovals.data(), dv, (size_t)c * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(oids.data(), di, (size_t)c * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            }
+            return true;
+        };
+        std::string err;
+        return nc_duo_merge_filter_halves(V0, temp, min_p, kMaxCand,
+                                          max0, cnt0, v0, i0, max1, cnt1, v1, i1,
+                                          redo, out_cands, used_filter, err);
+    };
+
+    bool ok = true;
+    // 4b. Candidates on both halves
+    {
+        std::vector<float> h0(V0, -20.0f), h1(V1, -20.0f);
+        h0[11] = 8.5f; h0[77] = 7.2f; h0[200] = 6.5f;
+        h1[5]  = 9.0f; h1[99] = 7.8f; h1[300] = 6.1f;
+        std::vector<std::pair<float, int>> cands;
+        bool used = false;
+        int redos = 0;
+        if (!run_gpu_merge(h0, h1, cands, used, redos) || !used || redos != 0 || cands.size() != 6) {
+            std::fprintf(stderr, "FAIL (duo_head_merge both halves): used=%d redos=%d size=%zu\n",
+                         (int)used, redos, cands.size());
+            ok = false;
+        }
+    }
+    // 4c. Overflow on half 0 (> 1024 above local max0 + min_off), rescued by redo with half 1's higher max1
+    {
+        std::vector<float> h0(V0, -20.0f), h1(V1, -20.0f);
+        for (int i = 0; i < 1500; ++i) h0[(size_t)i] = 5.0f;  // local max0=7.5 -> 1500 cands > 1024!
+        h0[7] = 7.5f; h0[8] = 7.2f;                           // only 2 survive global max1=10.0 (cut ~7.0)
+        h1[12] = 10.0f; h1[34] = 8.0f;
+        std::vector<std::pair<float, int>> cands;
+        bool used = false;
+        int redos = 0;
+        if (!run_gpu_merge(h0, h1, cands, used, redos) || !used || redos != 1 || cands.size() != 4) {
+            std::fprintf(stderr, "FAIL (duo_head_merge overflow redo h0): used=%d redos=%d size=%zu\n",
+                         (int)used, redos, cands.size());
+            ok = false;
+        }
+    }
+    // 4d. NaN on lower-max half (max0=1.0, max1=20.0, cut~17.0 > max0): must NOT swallow NaN, must fall back!
+    {
+        std::vector<float> h0(V0, -20.0f), h1(V1, -20.0f);
+        h0[10] = 1.0f;
+        h0[123] = std::numeric_limits<float>::quiet_NaN();
+        h1[5] = 20.0f; h1[6] = 19.0f;
+        std::vector<std::pair<float, int>> cands;
+        bool used = true;
+        int redos = 0;
+        if (!run_gpu_merge(h0, h1, cands, used, redos) || used || redos != 0) {
+            std::fprintf(stderr, "FAIL (duo_head_merge NaN on lower half): used=%d redos=%d size=%zu\n",
+                         (int)used, redos, cands.size());
+            ok = false;
+        }
+    }
+    // 4e. Overflow on half 1 rescued by redo with half 0's higher max0
+    {
+        std::vector<float> h0(V0, -20.0f), h1(V1, -20.0f);
+        h0[12] = 10.0f; h0[34] = 8.0f;
+        for (int i = 0; i < 1500; ++i) h1[(size_t)i] = 5.0f;
+        h1[7] = 7.5f; h1[8] = 7.2f;
+        std::vector<std::pair<float, int>> cands;
+        bool used = false;
+        int redos = 0;
+        if (!run_gpu_merge(h0, h1, cands, used, redos) || !used || redos != 1 || cands.size() != 4) {
+            std::fprintf(stderr, "FAIL (duo_head_merge overflow redo h1): used=%d redos=%d size=%zu\n",
+                         (int)used, redos, cands.size());
+            ok = false;
+        }
+    }
+    // 4f. Both halves overflow -> fallback to full logits (used == false)
+    {
+        std::vector<float> h0(V0, -20.0f), h1(V1, -20.0f);
+        for (int i = 0; i < 1500; ++i) { h0[(size_t)i] = 9.0f; h1[(size_t)i] = 9.0f; }
+        std::vector<std::pair<float, int>> cands;
+        bool used = true;
+        int redos = 0;
+        if (!run_gpu_merge(h0, h1, cands, used, redos) || used) {
+            std::fprintf(stderr, "FAIL (duo_head_merge both overflow): used=%d redos=%d\n", (int)used, redos);
+            ok = false;
+        }
+    }
+
+    cudaFree(d_l0); cudaFree(d_l1);
+    cudaFree(d_max0); cudaFree(d_max1);
+    cudaFree(d_cnt0); cudaFree(d_cnt1);
+    cudaFree(d_val0); cudaFree(d_val1);
+    cudaFree(d_id0); cudaFree(d_id1);
+    cudaStreamDestroy(st);
+    if (ok) std::printf("[nc_batch_test] PASS duo_head_merge\n");
+    return ok;
+}
+
+// 5. Lost partner (test hook) gives an error, resets the slot cleanly, no hang, and recovered logits match reference.
+inline bool test_duo_lost_partner_recovery(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_lost_partner_recovery: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo lost-partner error & recovery (%s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 64;
+    opts.max_slots = 2;
+    opts.max_chunk = 32;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_lost_partner): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_lost_partner): load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng.duo_active()) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): duo_active() is false\n");
+        return false;
+    }
+
+    int tok = 5;
+    int out_id = -1;
+    // Step 0 takes normal path (sets last_step_slot=0); Step 1 runs duo (duo_steps=1).
+    if (!eng.forward_tokens_slot(0, &tok, 1, false, nullptr, &out_id, err) ||
+        !eng.forward_tokens_slot(0, &out_id, 1, false, nullptr, &out_id, err)) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): initial tokens failed: %s\n", err.c_str());
+        return false;
+    }
+    if (eng.stats().duo_steps != 1) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): expected duo_steps=1, got %llu\n",
+                     (unsigned long long)eng.stats().duo_steps);
+        return false;
+    }
+
+    // Inject lost partner on the next duo token: must fail cleanly, reset slot, and not hang!
+    eng.debug_duo_inject_lost_partner_once();
+    err.clear();
+    if (eng.forward_tokens_slot(0, &out_id, 1, false, nullptr, &out_id, err)) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): expected error on injected lost partner\n");
+        return false;
+    }
+    if (err.find("lost partner") == std::string::npos || err.find("slot reset") == std::string::npos) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): unexpected error string: %s\n", err.c_str());
+        return false;
+    }
+    if (eng.stats().duo_steps != 1 || eng.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): bad post-fault state (duo_steps=%llu gdp_on_helper=%d)\n",
+                     (unsigned long long)eng.stats().duo_steps, (int)eng.debug_duo_slot_gdp_on_helper(0));
+        return false;
+    }
+
+    // Slot was reset to pos 0 with duo disabled for this slot: next request runs normal path and must match fresh ref!
+    std::vector<float> l_ref, l_rec;
+    int g_ref = -1, g_rec = -1;
+    eng_ref.reset_slot(0);
+    if (!eng_ref.forward_tokens_slot(0, &tok, 1, true, &l_ref, &g_ref, err) ||
+        !eng.forward_tokens_slot(0, &tok, 1, true, &l_rec, &g_rec, err)) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): fallback request failed: %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_rec, l_ref, "duo_lost_fallback", 0) || g_rec != g_ref) {
+        return false;
+    }
+    if (eng.stats().duo_steps != 1) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): duo ran while disabled (duo_steps=%llu)\n",
+                     (unsigned long long)eng.stats().duo_steps);
+        return false;
+    }
+
+    // Explicit reset_slot(0) re-enables duo; verify 2-token sequence (step 0 normal, step 1 duo) matches ref bit-for-bit.
+    eng_ref.reset_slot(0);
+    eng.reset_slot(0);
+    int tok2 = 13;
+    if (!eng_ref.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err) ||
+        !eng.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err) ||
+        !eng_ref.forward_tokens_slot(0, &tok2, 1, true, &l_ref, &g_ref, err) ||
+        !eng.forward_tokens_slot(0, &tok2, 1, true, &l_rec, &g_rec, err)) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): post-reset request failed: %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_rec, l_ref, "duo_lost_post_reset", 1) || g_rec != g_ref) {
+        return false;
+    }
+    if (eng.stats().duo_steps != 2) {
+        std::fprintf(stderr, "FAIL (duo_lost_partner): expected duo_steps=2 after reset, got %llu\n",
+                     (unsigned long long)eng.stats().duo_steps);
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS duo_lost_partner_recovery (duo_steps=%llu)\n",
+                (unsigned long long)eng.stats().duo_steps);
+    return true;
+}
+
+
+// 6. Duo with MTP loaded (T=1, T=3, step_mtp_greedy, and forward_and_sample_slot at temp=0.7).
+inline bool test_duo_mtp_and_sampling(const std::string& mtp_model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_mtp_and_sampling: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo MTP + forward_and_sample_slot parity (%s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    NcEngineOpts opts;
+    opts.model_dir = mtp_model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 1;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.load_mtp = true;
+    opts.mtp_depth = 3;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_mtp): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_mtp): duo load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_duo.duo_active()) {
+        std::fprintf(stderr, "FAIL (duo_mtp): duo_active() is false\n");
+        return false;
+    }
+
+    const int V = eng_ref.config().vocab_size;
+    std::vector<int> pf = {2, 5, 9, 13, 17, 21, 25, 29};
+    if (!eng_ref.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+        !eng_duo.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (duo_mtp): prefill: %s\n", err.c_str());
+        return false;
+    }
+
+    // T=1 and T=3 steps with MTP catchup active
+    for (int step_T : {1, 3}) {
+        std::vector<int> toks((size_t)step_T);
+        for (int j = 0; j < step_T; ++j) toks[(size_t)j] = 3 + ((step_T * 11 + j * 7) % (V - 4));
+        std::vector<float> lr, ld;
+        int gr = -1, gd = -1;
+        if (!eng_ref.forward_tokens(toks.data(), step_T, true, &lr, &gr, err) ||
+            !eng_duo.forward_tokens(toks.data(), step_T, true, &ld, &gd, err)) {
+            std::fprintf(stderr, "FAIL (duo_mtp T=%d): forward: %s\n", step_T, err.c_str());
+            return false;
+        }
+        if (!duo_test_detail::logits_bit_equal(ld, lr, "duo_mtp", step_T) || gd != gr) return false;
+        if (eng_duo.slot_mtp_pos(0) != eng_ref.slot_mtp_pos(0)) {
+            std::fprintf(stderr, "FAIL (duo_mtp T=%d): mtp_pos %d != %d\n",
+                         step_T, eng_duo.slot_mtp_pos(0), eng_ref.slot_mtp_pos(0));
+            return false;
+        }
+    }
+
+    // Speculative decode step via step_mtp_greedy (exercises verify window in duo + MTP state)
+    int last_tok = 7;
+    for (int s = 0; s < 3; ++s) {
+        std::vector<int> out_r, out_d;
+        if (!eng_ref.step_mtp_greedy(last_tok, 3, out_r, err) ||
+            !eng_duo.step_mtp_greedy(last_tok, 3, out_d, err)) {
+            std::fprintf(stderr, "FAIL (duo_mtp greedy s=%d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (out_d != out_r || eng_duo.slot_mtp_pos(0) != eng_ref.slot_mtp_pos(0)) {
+            std::fprintf(stderr, "FAIL (duo_mtp greedy s=%d): mismatch (len %zu vs %zu, mtp_pos %d vs %d)\n",
+                         s, out_d.size(), out_r.size(), eng_duo.slot_mtp_pos(0), eng_ref.slot_mtp_pos(0));
+            return false;
+        }
+        last_tok = out_r.back();
+    }
+
+    // forward_and_sample_slot with temperature > 0 (exercises need_full_logits && !out_last_logits D2H path)
+    const uint64_t duo_before_samp = eng_duo.stats().duo_steps;
+    int st_r = last_tok, st_d = last_tok;
+    for (int s = 0; s < 4; ++s) {
+        const uint64_t seed = 0x5A170000ULL + (uint64_t)s * 1337ULL;
+        if (!eng_ref.forward_and_sample_slot(0, &st_r, 1, 0.7f, 0.9f, 0.0f, 40, seed, &st_r, err) ||
+            !eng_duo.forward_and_sample_slot(0, &st_d, 1, 0.7f, 0.9f, 0.0f, 40, seed, &st_d, err)) {
+            std::fprintf(stderr, "FAIL (duo_mtp sample s=%d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (st_d != st_r) {
+            std::fprintf(stderr, "FAIL (duo_mtp sample s=%d): token %d != %d\n", s, st_d, st_r);
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps <= duo_before_samp) {
+        std::fprintf(stderr, "FAIL (duo_mtp sample): duo_steps did not advance (%llu)\n",
+                     (unsigned long long)eng_duo.stats().duo_steps);
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS duo_mtp_and_sampling (duo_steps=%llu)\n",
+                (unsigned long long)eng_duo.stats().duo_steps);
+    return true;
+}
+
+// 7. Quantized (Q8_0) duo parity: debug_quantize_all_q8_0 + debug_duo_reinit, T=1 & T=3, forced row-split.
+inline bool test_duo_quantized(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_quantized: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo quantized (Q8_0) parity (%s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_q8): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (duo_q8): duo load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_ref.debug_quantize_all_q8_0(err) || !eng_duo.debug_quantize_all_q8_0(err)) {
+        std::fprintf(stderr, "FAIL (duo_q8): debug_quantize_all_q8_0: %s\n", err.c_str());
+        return false;
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.debug_duo_reinit(err)) {
+            std::fprintf(stderr, "FAIL (duo_q8): debug_duo_reinit: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_duo.duo_active() || eng_duo.debug_duo_mirrored_dsa_count() <= 0) {
+        std::fprintf(stderr, "FAIL (duo_q8): duo_active=%d mirrored=%d\n",
+                     (int)eng_duo.duo_active(), eng_duo.debug_duo_mirrored_dsa_count());
+        return false;
+    }
+
+    const int V = eng_ref.config().vocab_size;
+    auto check_q8 = [&](const char* tag, int step_T) -> bool {
+        eng_ref.reset_slot(0);
+        eng_duo.reset_slot(0);
+        std::vector<int> pf = {4, 8, 12, 16, 20, 24};
+        if (!eng_ref.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_duo.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (%s): prefill: %s\n", tag, err.c_str());
+            return false;
+        }
+        for (int s = 0; s < 5; ++s) {
+            std::vector<int> toks((size_t)step_T);
+            for (int j = 0; j < step_T; ++j) toks[(size_t)j] = 1 + ((s * 9 + j * 3 + 5) % (V - 2));
+            std::vector<float> lr, ld;
+            int gr = -1, gd = -1;
+            if (!eng_ref.forward_tokens(toks.data(), step_T, true, &lr, &gr, err) ||
+                !eng_duo.forward_tokens(toks.data(), step_T, true, &ld, &gd, err)) {
+                std::fprintf(stderr, "FAIL (%s s=%d): forward: %s\n", tag, s, err.c_str());
+                return false;
+            }
+            if (!duo_test_detail::logits_bit_equal(ld, lr, tag, s) || gd != gr) return false;
+        }
+        return true;
+    };
+
+    if (!check_q8("duo_q8_T1", 1)) return false;
+    if (!check_q8("duo_q8_T3", 3)) return false;
+    {
+        duo_test_detail::ScopedEnvVar split_env("STRATA_NC_DUO_FORCE_SPLIT", "1");
+        if (!check_q8("duo_q8_split_T1", 1)) return false;
+        if (!check_q8("duo_q8_split_T3", 3)) return false;
+    }
+    if (eng_duo.stats().duo_steps == 0 || eng_duo.stats().duo_mirrored_dsa_blocks == 0) {
+        std::fprintf(stderr, "FAIL (duo_q8): duo_steps=%llu mirrored_dsa_blocks=%llu\n",
+                     (unsigned long long)eng_duo.stats().duo_steps,
+                     (unsigned long long)eng_duo.stats().duo_mirrored_dsa_blocks);
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS duo_quantized (duo_steps=%llu, mirrored_dsa_blocks=%llu)\n",
+                (unsigned long long)eng_duo.stats().duo_steps,
+                (unsigned long long)eng_duo.stats().duo_mirrored_dsa_blocks);
+    return true;
+}
+// 7b. Two-card hot expert copies: .eprof placement, STRATA_NC_DUO_COPIES=0, T=1..4 (+ T=1 cuda_graph)
+//     parity across all/half/none/one-block-uncopied layouts, exact usage counters, and drop/double/mismatch detection.
+inline bool test_duo_hot_expert_copies(const std::string& tmp_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP duo_hot_expert_copies: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] duo hot expert copies (T=1..4, layouts, counters, drop/double guards, %s)...\n",
+                two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+
+    namespace fs = std::filesystem;
+    using namespace batch_test_detail;
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "FAIL (duo_copies): mkdir %s failed\n", tmp_dir.c_str());
+        return false;
+    }
+
+    // 4-block model ("ME*EMEM-"): Block 0 GDP+MoE (GPU 0), Block 1 DSA+MoE (GPU 0),
+    // Block 2 GDP+MoE (GPU 1), Block 3 GDP+Dense (GPU 1). TQ2_T-compatible dims (256).
+    const int H = 256, head_dim = 256, n_heads = 2, n_kv_heads = 1, hidden_dim = 512;
+    const int dsa_topk = 8, dsa_n_heads = 2, dsa_head_dim = 128;
+    const int gdp_n_qk = 2, gdp_n_v = 2, gdp_qk_d = 128, gdp_v_d = 64, gdp_hh = 3;
+    const int E = 4, K = 2, L = 256, I = 256, vocab = 128;
+    {
+        std::ofstream pf(tmp_dir + "/params.json");
+        if (!pf) return false;
+        pf << "{\n"
+           << "  \"dim\": " << H << ",\n"
+           << "  \"n_layers\": 8,\n"
+           << "  \"head_dim\": " << head_dim << ",\n"
+           << "  \"hidden_dim\": " << hidden_dim << ",\n"
+           << "  \"n_heads\": " << n_heads << ",\n"
+           << "  \"n_kv_heads\": " << n_kv_heads << ",\n"
+           << "  \"norm_eps\": 1e-5,\n"
+           << "  \"vocab_size\": " << vocab << ",\n"
+           << "  \"tied_embeddings\": false,\n"
+           << "  \"max_position_embeddings\": 1024,\n"
+           << "  \"hybrid_layer_pattern\": \"ME*EMEM-\",\n"
+           << "  \"squared_relu_tanh_clamp_scale\": 8.0,\n"
+           << "  \"unemb_logits_in_fp32\": true,\n"
+           << "  \"dsa\": {\"topk\": " << dsa_topk << ", \"n_heads\": " << dsa_n_heads
+           << ", \"head_dim\": " << dsa_head_dim << ", \"norm_eps\": 1e-5, \"sharing\": \"mqa\"},\n"
+           << "  \"gdp\": {\"n_qk_heads\": " << gdp_n_qk << ", \"n_v_heads\": " << gdp_n_v
+           << ", \"qk_head_dim\": " << gdp_qk_d << ", \"v_head_dim\": " << gdp_v_d
+           << ", \"conv_kernel_size\": 4, \"num_householder\": " << gdp_hh << "},\n"
+           << "  \"residual\": {\"wide_residual\": {\"num_residuals\": 3, \"retention\": {\"max_forget\": 0.5}}},\n"
+           << "  \"moe\": {\"num_experts\": " << E << ", \"num_experts_per_tok\": " << K << ", \"expert_latent_dim\": " << L
+           << ", \"expert_hidden_dim\": " << I << ", \"routed_scale\": 1.0, \"use_load_balancing_bias\": true}\n"
+           << "}\n";
+    }
+    {
+        MiniStWriter w;
+        uint64_t rng = 0xC091E5208071ACE1ULL;
+        auto add_wide = [&](const std::string& pref) {
+            w.add_f32(pref + ".reader.read_logit", {3}, {0.5f, -0.2f, 0.1f});
+            w.add_f32(pref + ".writer.write_logit", {3}, {0.4f, 0.1f, -0.3f});
+            w.add_f32(pref + ".writer.discount.retention_logit", {3}, {1.0f, 0.5f, 0.2f});
+        };
+        auto add_gdp = [&](int sublayer) {
+            const std::string p = "layers." + std::to_string(sublayer);
+            const std::string ap = p + ".attention";
+            const int q_dim = gdp_n_qk * gdp_qk_d;
+            const int k_dim = gdp_n_qk * gdp_qk_d * gdp_hh;
+            const int v_dim = gdp_n_v * gdp_v_d * gdp_hh;
+            const int o_dim = gdp_n_v * gdp_v_d;
+            w.add_bf16(p + ".attention_norm.weight", {H}, rng, 0.05f, 1.0f);
+            add_wide(p + ".attention_connection");
+            w.add_bf16(ap + ".wq.weight", {q_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".wk.weight", {k_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".wv.weight", {v_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".wo_gate.weight", {o_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".w_decay.weight", {gdp_n_v, H}, rng, 0.08f);
+            w.add_bf16(ap + ".w_beta.weight", {gdp_n_v * gdp_hh, H}, rng, 0.08f);
+            w.add_bf16(ap + ".q_conv1d.weight", {q_dim, 1, 4}, rng, 0.10f);
+            w.add_bf16(ap + ".k_conv1d.weight", {k_dim, 1, 4}, rng, 0.10f);
+            w.add_bf16(ap + ".v_conv1d.weight", {v_dim, 1, 4}, rng, 0.10f);
+            w.add_f32(ap + ".decay.A_log", {gdp_n_v}, {-0.5f, -0.3f});
+            w.add_f32(ap + ".decay.dt_bias", {gdp_n_v}, {0.1f, 0.2f});
+            w.add_bf16(ap + ".o_norm.weight", {o_dim}, rng, 0.05f, 1.0f);
+            w.add_bf16(ap + ".wo.weight", {H, o_dim}, rng, 0.08f);
+        };
+        auto add_moe = [&](int sublayer) {
+            const std::string p = "layers." + std::to_string(sublayer);
+            w.add_bf16(p + ".ffn_norm.weight", {H}, rng, 0.05f, 1.0f);
+            add_wide(p + ".ffn_connection");
+            w.add_f32(p + ".shortcut_moe_reader.read_logit", {3}, {0.3f, 0.2f, -0.1f});
+            w.add_bf16(p + ".shortcut_moe_pre_norm.weight", {H}, rng, 0.05f, 1.0f);
+            w.add_bf16(p + ".gate.weight", {E, H}, rng, 0.08f);
+            w.add_f32(p + ".router_biases", {E}, std::vector<float>((size_t)E, 0.0f));
+            w.add_bf16(p + ".routed_expert_down_proj.weight", {L, H}, rng, 0.08f);
+            w.add_bf16(p + ".routed_expert_norm.weight", {L}, rng, 0.05f, 1.0f);
+            w.add_bf16(p + ".routed_expert_up_proj.weight", {H, L}, rng, 0.08f);
+            w.add_bf16(p + ".shared_experts.w1.weight", {I, H}, rng, 0.06f);
+            w.add_bf16(p + ".shared_experts.w2.weight", {H, I}, rng, 0.06f);
+            const size_t w1_p_nb = (size_t)I * (size_t)(L / 2);
+            const size_t w1_s_nb = (size_t)I * (size_t)(L / 32);
+            const size_t w2_p_nb = (size_t)L * (size_t)(I / 2);
+            const size_t w2_s_nb = (size_t)L * (size_t)(I / 32);
+            for (int e = 0; e < E; ++e) {
+                const std::string ep = p + ".experts." + std::to_string(e);
+                std::vector<uint8_t> w1p(w1_p_nb), w1s(w1_s_nb, 123u);
+                std::vector<uint8_t> w2p(w2_p_nb), w2s(w2_s_nb, 123u);
+                for (size_t k = 0; k < w1_p_nb; ++k) w1p[k] = det_u8(rng);
+                for (size_t k = 0; k < w2_p_nb; ++k) w2p[k] = det_u8(rng);
+                w.add_u8(ep + ".w1.weight", {I, L / 2}, w1p);
+                w.add_u8(ep + ".w1.weight_scale", {I, L / 32}, w1s);
+                w.add_u8(ep + ".w2.weight", {L, I / 2}, w2p);
+                w.add_u8(ep + ".w2.weight_scale", {L, I / 32}, w2s);
+            }
+        };
+        auto add_dsa = [&](int sublayer) {
+            const std::string p = "layers." + std::to_string(sublayer);
+            const std::string ap = p + ".attention";
+            const int q_dim = n_heads * head_dim;
+            const int kv_dim = n_kv_heads * head_dim;
+            const int idx_q_dim = dsa_n_heads * dsa_head_dim;
+            const int idx_k_dim = dsa_head_dim;
+            w.add_bf16(p + ".attention_norm.weight", {H}, rng, 0.05f, 1.0f);
+            add_wide(p + ".attention_connection");
+            w.add_bf16(ap + ".wq.weight", {q_dim, H}, rng, 0.07f);
+            w.add_bf16(ap + ".wk.weight", {kv_dim, H}, rng, 0.07f);
+            w.add_bf16(ap + ".wv.weight", {kv_dim, H}, rng, 0.07f);
+            w.add_bf16(ap + ".wo.weight", {H, q_dim}, rng, 0.07f);
+            w.add_bf16(ap + ".indexer.q_input_norm.weight", {H}, rng, 0.05f, 1.0f);
+            w.add_bf16(ap + ".indexer.q_input_norm.bias", {H}, rng, 0.02f);
+            w.add_bf16(ap + ".indexer.wq_b.weight", {idx_q_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".indexer.wk.weight", {idx_k_dim, H}, rng, 0.08f);
+            w.add_bf16(ap + ".indexer.k_norm.weight", {idx_k_dim}, rng, 0.05f, 1.0f);
+            w.add_bf16(ap + ".indexer.k_norm.bias", {idx_k_dim}, rng, 0.02f);
+            w.add_bf16(ap + ".indexer.weights_proj.weight", {dsa_n_heads, H}, rng, 0.08f);
+        };
+        auto add_dense = [&](int sublayer) {
+            const std::string p = "layers." + std::to_string(sublayer);
+            w.add_bf16(p + ".ffn_norm.weight", {H}, rng, 0.05f, 1.0f);
+            add_wide(p + ".ffn_connection");
+            w.add_bf16(p + ".ffn.ffn.w1.weight", {hidden_dim, H}, rng, 0.06f);
+            w.add_bf16(p + ".ffn.ffn.w2.weight", {H, hidden_dim}, rng, 0.06f);
+        };
+        w.add_bf16("tok_embeddings.weight", {vocab, H}, rng, 0.25f);
+        add_gdp(0); add_moe(0);      // Block 0: GDP + MoE (GPU 0)
+        add_dsa(2); add_moe(2);      // Block 1: DSA + MoE (GPU 0)
+        add_gdp(4); add_moe(4);      // Block 2: GDP + MoE (GPU 1)
+        add_gdp(6); add_dense(7);    // Block 3: GDP + Dense (GPU 1)
+        w.add_f32("wide_residual_readout.read_logit", {3}, {0.3f, -0.1f, 0.2f});
+        w.add_bf16("norm.weight", {H}, rng, 0.05f, 1.0f);
+        w.add_bf16("output.weight", {vocab, H}, rng, 0.08f);
+        if (!w.write(tmp_dir + "/consolidated.safetensors")) return false;
+    }
+
+    NcEngineOpts opts;
+    opts.model_dir = tmp_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+    std::string err;
+
+    // 1. Missing .eprof -> 0 copies placed.
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        NcEngine eng_no_eprof;
+        if (!eng_no_eprof.load(opts, err) ||
+            !eng_no_eprof.debug_quantize_q4k_tq2t(false, false, err) ||
+            !eng_no_eprof.debug_duo_reinit(err)) {
+            std::fprintf(stderr, "FAIL (duo_copies no_eprof): %s\n", err.c_str());
+            return false;
+        }
+        if (!eng_no_eprof.duo_active() || eng_no_eprof.debug_duo_hot_copy_count() != 0) {
+            std::fprintf(stderr, "FAIL (duo_copies no_eprof): active=%d copies=%d\n",
+                         (int)eng_no_eprof.duo_active(), eng_no_eprof.debug_duo_hot_copy_count());
+            return false;
+        }
+    }
+
+    // Write nemochonk.eprof (3 MoE layers x 4 experts).
+    {
+        std::ofstream ef(tmp_dir + "/nemochonk.eprof", std::ios::binary | std::ios::trunc);
+        if (!ef) return false;
+        const char magic[8] = {'N', 'C', 'E', 'P', 'R', 'O', 'F', '1'};
+        const uint32_t nl = 3, ne = 4;
+        ef.write(magic, 8);
+        ef.write(reinterpret_cast<const char*>(&nl), 4);
+        ef.write(reinterpret_cast<const char*>(&ne), 4);
+        const uint64_t counts[12] = {
+            400, 300, 200, 100,
+            400, 300, 200, 100,
+            100, 200, 300, 400
+        };
+        ef.write(reinterpret_cast<const char*>(counts), sizeof(counts));
+    }
+
+    // 2. Copies are off unless STRATA_NC_DUO_COPIES=1, which loads them on both cards.
+    NcEngine eng_nocopy, eng_copy;
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        duo_test_detail::ScopedEnvVar c0("STRATA_NC_DUO_COPIES", "0");
+        if (!eng_nocopy.load(opts, err) ||
+            !eng_nocopy.debug_quantize_q4k_tq2t(false, false, err) ||
+            !eng_nocopy.debug_duo_reinit(err)) {
+            std::fprintf(stderr, "FAIL (duo_copies nocopy init): %s\n", err.c_str());
+            return false;
+        }
+        if (!eng_nocopy.duo_active() || eng_nocopy.debug_duo_hot_copy_count() != 0) {
+            std::fprintf(stderr, "FAIL (duo_copies STRATA_NC_DUO_COPIES=0): copies=%d\n",
+                         eng_nocopy.debug_duo_hot_copy_count());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        duo_test_detail::ScopedEnvVar c1("STRATA_NC_DUO_COPIES", "1");
+        if (!eng_copy.load(opts, err) ||
+            !eng_copy.debug_quantize_q4k_tq2t(false, false, err) ||
+            !eng_copy.debug_duo_reinit(err)) {
+            std::fprintf(stderr, "FAIL (duo_copies copy init): %s\n", err.c_str());
+            return false;
+        }
+        if (!eng_copy.duo_active() ||
+            eng_copy.debug_duo_hot_copy_count(0) <= 0 ||
+            eng_copy.debug_duo_hot_copy_count(1) <= 0) {
+            std::fprintf(stderr, "FAIL (duo_copies eprof): active=%d g0=%d g1=%d\n",
+                         (int)eng_copy.duo_active(),
+                         eng_copy.debug_duo_hot_copy_count(0),
+                         eng_copy.debug_duo_hot_copy_count(1));
+            return false;
+        }
+    }
+
+    eng_nocopy.debug_count_experts();
+    eng_copy.debug_count_experts();
+
+    auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        float mx = 0.0f;
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+        return mx;
+    };
+
+    // 3. Parity for T = 1..4 across all 4 copy layouts + exact usage counters.
+    struct Layout {
+        const char* name;
+        std::vector<std::vector<int>> plan;
+    };
+    const std::vector<Layout> layouts = {
+        {"all_copied",         {{0, 1, 2, 3}, {}, {0, 1, 2, 3}, {}}},
+        {"half_copied",        {{0, 1},       {}, {2, 3},       {}}},
+        {"none_copied",        {{},           {}, {},           {}}},
+        {"one_block_uncopied", {{0, 1},       {}, {},           {}}},
+    };
+
+    for (const auto& lay : layouts) {
+        {
+            duo_test_detail::ScopedDuoEnv env1("1");
+            if (!eng_copy.debug_duo_set_hot_copies(lay.plan, err)) {
+                std::fprintf(stderr, "FAIL (duo_copies %s): set_hot_copies: %s\n", lay.name, err.c_str());
+                return false;
+            }
+        }
+        for (int step_T : {1, 2, 3, 4}) {
+            eng_nocopy.reset_slot(0);
+            eng_copy.reset_slot(0);
+            eng_nocopy.reset_stats();
+            eng_copy.reset_stats();
+
+            std::vector<uint64_t> ref_hits_before[3], got_hits_before[3];
+            const int moe_blks[3] = {0, 1, 2};
+            for (int mi = 0; mi < 3; ++mi) {
+                eng_nocopy.debug_moe_layer_counters(moe_blks[mi], &ref_hits_before[mi], nullptr, nullptr);
+                eng_copy.debug_moe_layer_counters(moe_blks[mi], &got_hits_before[mi], nullptr, nullptr);
+            }
+
+            std::vector<int> pf = {5, 11, 17, 23, 29, 31};
+            if (!eng_nocopy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+                !eng_copy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (duo_copies %s T=%d): prefill: %s\n", lay.name, step_T, err.c_str());
+                return false;
+            }
+            for (int s = 0; s < 3; ++s) {
+                std::vector<int> toks((size_t)step_T);
+                for (int j = 0; j < step_T; ++j) toks[(size_t)j] = 1 + ((s * 11 + j * 7 + 3) % (vocab - 2));
+                std::vector<float> lr, lc;
+                int gr = -1, gc = -1;
+                if (!eng_nocopy.forward_tokens(toks.data(), step_T, true, &lr, &gr, err) ||
+                    !eng_copy.forward_tokens(toks.data(), step_T, true, &lc, &gc, err)) {
+                    std::fprintf(stderr, "FAIL (duo_copies %s T=%d s=%d): forward: %s\n", lay.name, step_T, s, err.c_str());
+                    return false;
+                }
+                const float diff = max_abs_diff(lc, lr);
+                if (diff > 5e-3f || gc != gr) {
+                    std::fprintf(stderr, "FAIL (duo_copies %s T=%d s=%d): diff=%.6g greedy=(%d vs %d)\n",
+                                 lay.name, step_T, s, diff, gc, gr);
+                    return false;
+                }
+            }
+            // Verify expert usage counters match exactly (every choice counted once).
+            if (eng_copy.stats().total_expert_lookups != eng_nocopy.stats().total_expert_lookups) {
+                std::fprintf(stderr, "FAIL (duo_copies %s T=%d): total_expert_lookups mismatch (%llu vs %llu)\n",
+                             lay.name, step_T,
+                             (unsigned long long)eng_copy.stats().total_expert_lookups,
+                             (unsigned long long)eng_nocopy.stats().total_expert_lookups);
+                return false;
+            }
+            for (int mi = 0; mi < 3; ++mi) {
+                std::vector<uint64_t> rh, gh;
+                eng_nocopy.debug_moe_layer_counters(moe_blks[mi], &rh, nullptr, nullptr);
+                eng_copy.debug_moe_layer_counters(moe_blks[mi], &gh, nullptr, nullptr);
+                uint64_t sum_delta = 0;
+                for (int e = 0; e < E; ++e) {
+                    const uint64_t dr = rh[(size_t)e] - ref_hits_before[mi][(size_t)e];
+                    const uint64_t dg = gh[(size_t)e] - got_hits_before[mi][(size_t)e];
+                    if (dr != dg) {
+                        std::fprintf(stderr, "FAIL (duo_copies %s T=%d blk=%d e=%d): hit delta mismatch (%llu vs %llu)\n",
+                                     lay.name, step_T, moe_blks[mi], e,
+                                     (unsigned long long)dg, (unsigned long long)dr);
+                        return false;
+                    }
+                    sum_delta += dg;
+                }
+                const uint64_t want_choices = (uint64_t)(pf.size() + 3u * (size_t)step_T) * (uint64_t)K;
+                if (sum_delta != want_choices) {
+                    std::fprintf(stderr, "FAIL (duo_copies %s T=%d blk=%d): sum_delta=%llu (want %llu)\n",
+                                 lay.name, step_T, moe_blks[mi],
+                                 (unsigned long long)sum_delta, (unsigned long long)want_choices);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. T = 1 with CUDA graphs enabled (opts.cuda_graph = 1).
+    {
+        NcEngineOpts gopts = opts;
+        gopts.cuda_graph = 1;
+        duo_test_detail::ScopedDuoEnv env1("1");
+        NcEngine eng_cg;
+        if (!eng_cg.load(gopts, err) ||
+            !eng_cg.debug_quantize_q4k_tq2t(false, false, err) ||
+            !eng_cg.debug_duo_set_hot_copies({{0, 1}, {}, {2, 3}, {}}, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies cuda_graph): init: %s\n", err.c_str());
+            return false;
+        }
+        eng_nocopy.reset_slot(0);
+        eng_cg.reset_slot(0);
+        std::vector<int> pf = {5, 11, 17, 23, 29, 31};
+        if (!eng_nocopy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_cg.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies cuda_graph): prefill: %s\n", err.c_str());
+            return false;
+        }
+        for (int s = 0; s < 3; ++s) {
+            int tok = 1 + ((s * 13 + 7) % (vocab - 2));
+            std::vector<float> lr, lg;
+            int gr = -1, gg = -1;
+            if (!eng_nocopy.forward_tokens(&tok, 1, true, &lr, &gr, err) ||
+                !eng_cg.forward_tokens(&tok, 1, true, &lg, &gg, err)) {
+                std::fprintf(stderr, "FAIL (duo_copies cuda_graph s=%d): forward: %s\n", s, err.c_str());
+                return false;
+            }
+            if (max_abs_diff(lg, lr) > 5e-3f || gg != gr) {
+                std::fprintf(stderr, "FAIL (duo_copies cuda_graph s=%d): diff=%.6g greedy=(%d vs %d)\n",
+                             s, max_abs_diff(lg, lr), gg, gr);
+                return false;
+            }
+        }
+    }
+
+    // 5. Fault check: dropping an active expert or computing it twice must fail parity,
+    //    and a router disagreement between cards must abort the step.
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_copy.debug_duo_set_hot_copies({{0, 1}, {}, {2, 3}, {}}, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies fault): set_hot_copies: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<int> pf = {5, 11, 17, 23, 29, 31};
+        int chosen_tok = -1;
+        int hit_exp = -1;
+        int miss_exp = -1;
+        std::vector<float> ref_logits;
+        for (int cand_tok = 1; cand_tok < 40 && hit_exp < 0; ++cand_tok) {
+            eng_nocopy.reset_slot(0);
+            if (!eng_nocopy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) return false;
+            std::vector<uint64_t> h0, h1;
+            eng_nocopy.debug_moe_layer_counters(0, &h0, nullptr, nullptr);
+            if (!eng_nocopy.forward_tokens(&cand_tok, 1, true, &ref_logits, nullptr, err)) return false;
+            eng_nocopy.debug_moe_layer_counters(0, &h1, nullptr, nullptr);
+            for (int e : {0, 1}) {
+                if (h1[(size_t)e] > h0[(size_t)e]) hit_exp = e;
+            }
+            for (int e = 0; e < E; ++e) {
+                if (h1[(size_t)e] == h0[(size_t)e]) miss_exp = e;
+            }
+            if (hit_exp >= 0 && miss_exp >= 0) chosen_tok = cand_tok;
+        }
+        if (chosen_tok < 0 || hit_exp < 0 || miss_exp < 0) {
+            std::fprintf(stderr, "FAIL (duo_copies fault): could not find token hitting a copied expert\n");
+            return false;
+        }
+
+        // 5a: Drop expert on both cards -> logits must diverge significantly.
+        eng_copy.reset_slot(0);
+        if (!eng_copy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_copy.debug_duo_corrupt_hot_copy(0, hit_exp, 1, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies drop): setup: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<float> drop_logits;
+        if (!eng_copy.forward_tokens(&chosen_tok, 1, true, &drop_logits, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies drop): forward: %s\n", err.c_str());
+            return false;
+        }
+        if (max_abs_diff(drop_logits, ref_logits) <= 5e-3f) {
+            std::fprintf(stderr, "FAIL (duo_copies drop): dropped expert was not detected (diff=%.6g)\n",
+                         max_abs_diff(drop_logits, ref_logits));
+            return false;
+        }
+
+        // 5b: Duplicate expert on both cards -> logits must diverge significantly.
+        if (!eng_copy.debug_duo_set_hot_copies({{0, 1}, {}, {2, 3}, {}}, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies double): reset copies: %s\n", err.c_str());
+            return false;
+        }
+        eng_copy.reset_slot(0);
+        if (!eng_copy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_copy.debug_duo_corrupt_hot_copy(0, hit_exp, 2, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies double): setup: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<float> dbl_logits;
+        if (!eng_copy.forward_tokens(&chosen_tok, 1, true, &dbl_logits, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies double): forward: %s\n", err.c_str());
+            return false;
+        }
+        if (max_abs_diff(dbl_logits, ref_logits) <= 5e-3f) {
+            std::fprintf(stderr, "FAIL (duo_copies double): double-computed expert was not detected (diff=%.6g)\n",
+                         max_abs_diff(dbl_logits, ref_logits));
+            return false;
+        }
+
+        // 5c: Router disagreement between cards -> swap check_ids must abort the step.
+        if (!eng_copy.debug_duo_set_hot_copies({{0, 1}, {}, {2, 3}, {}}, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies mismatch): reset copies: %s\n", err.c_str());
+            return false;
+        }
+        eng_copy.reset_slot(0);
+        if (!eng_copy.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_copy.debug_duo_corrupt_hot_copy(0, miss_exp, 3, err)) {
+            std::fprintf(stderr, "FAIL (duo_copies mismatch): setup: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<float> bad_logits;
+        std::string mismatch_err;
+        if (eng_copy.forward_tokens(&chosen_tok, 1, true, &bad_logits, nullptr, mismatch_err)) {
+            std::fprintf(stderr, "FAIL (duo_copies mismatch): router disagreement was not caught\n");
+            return false;
+        }
+    }
+
+    std::printf("[nc_batch_test] PASS duo_hot_expert_copies\n");
+    return true;
+}
+
+
+// 8. PART F: BF16 router weights vs F32 router weights (bit-identical) + non-zero low half stays F32.
+inline bool test_bf16_router(const std::string& tmp_f32_router_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP bf16_router: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] BF16 router bit-identity & non-zero low-half fallback...\n");
+
+    // Part 1: Direct kernel comparison nc_linear_f32 (F32 vs f32_exact_bf16 BF16) for M=1, 3, 10.
+    cudaSetDevice(gids[0]);
+    const int N = 128;
+    const int K = 256;
+    const int maxM = 10;
+    uint64_t rng = 0xBF16F32000012345ULL;
+    auto rand_f32 = [&](float scale) -> float {
+        const uint32_t r16 = (uint32_t)batch_test_detail::det_u8(rng) |
+                             ((uint32_t)batch_test_detail::det_u8(rng) << 8);
+        return (((float)r16 / 32767.5f) - 1.0f) * scale;
+    };
+    std::vector<float> h_wf32((size_t)N * (size_t)K);
+    std::vector<uint16_t> h_wbf16((size_t)N * (size_t)K);
+    for (size_t i = 0; i < h_wf32.size(); ++i) {
+        float v = rand_f32(0.25f);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u &= 0xFFFF0000u;
+        std::memcpy(&h_wf32[i], &u, 4);
+        h_wbf16[i] = (uint16_t)(u >> 16);
+    }
+    std::vector<uint16_t> h_a((size_t)maxM * (size_t)K);
+    for (size_t i = 0; i < h_a.size(); ++i) {
+        float v = rand_f32(0.5f);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        h_a[i] = (uint16_t)(u >> 16);
+    }
+
+    float* d_wf32 = nullptr;
+    __nv_bfloat16* d_wbf16 = nullptr;
+    __nv_bfloat16* d_a = nullptr;
+    float* d_c_f32 = nullptr;
+    float* d_c_bf16 = nullptr;
+    __nv_bfloat16* d_scratch = nullptr;
+    const size_t scratch_b = (size_t)N * (size_t)K * sizeof(float) + (size_t)maxM * (size_t)K * sizeof(float) + 1024;
+    cudaMalloc(&d_wf32, h_wf32.size() * sizeof(float));
+    cudaMalloc(&d_wbf16, h_wbf16.size() * sizeof(uint16_t));
+    cudaMalloc(&d_a, h_a.size() * sizeof(uint16_t));
+    cudaMalloc(&d_c_f32, (size_t)maxM * (size_t)N * sizeof(float));
+    cudaMalloc(&d_c_bf16, (size_t)maxM * (size_t)N * sizeof(float));
+    cudaMalloc(&d_scratch, scratch_b);
+    cudaMemcpy(d_wf32, h_wf32.data(), h_wf32.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wbf16, h_wbf16.data(), h_wbf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+
+    NcLinearWeight wf32{};
+    wf32.qtype = NcQuantType::F32;
+    wf32.raw = reinterpret_cast<uint8_t*>(d_wf32);
+    wf32.N = N;
+    wf32.K = K;
+    wf32.f32_exact_bf16 = false;
+
+    NcLinearWeight wbf16{};
+    wbf16.qtype = NcQuantType::BF16;
+    wbf16.bf16 = d_wbf16;
+    wbf16.N = N;
+    wbf16.K = K;
+    wbf16.f32_exact_bf16 = true;
+
+    bool kernel_ok = true;
+    for (int M : {1, 3, 10}) {
+        nc_linear_f32(handle, d_a, wf32, d_c_f32, M, d_scratch, (cudaStream_t)0);
+        nc_linear_f32(handle, d_a, wbf16, d_c_bf16, M, d_scratch, (cudaStream_t)0);
+        cudaDeviceSynchronize();
+        std::vector<float> out_f32((size_t)M * (size_t)N), out_bf16((size_t)M * (size_t)N);
+        cudaMemcpy(out_f32.data(), d_c_f32, out_f32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(out_bf16.data(), d_c_bf16, out_bf16.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (!duo_test_detail::logits_bit_equal(out_bf16, out_f32, "bf16_router_kernel", M)) {
+            kernel_ok = false;
+            break;
+        }
+    }
+    cublasDestroy(handle);
+    cudaFree(d_wf32);
+    cudaFree(d_wbf16);
+    cudaFree(d_a);
+    cudaFree(d_c_f32);
+    cudaFree(d_c_bf16);
+    cudaFree(d_scratch);
+    if (!kernel_ok) return false;
+
+    // Part 2: Model load test — block 0 gate is F32 with zero low 16 bits -> stored BF16;
+    // block 1 gate is F32 with non-zero low 16 bits -> kept F32; duo on vs off bit-identical.
+    if (!duo_test_detail::create_mini_duo_model(tmp_f32_router_dir, /*f32_router_test=*/true)) {
+        std::fprintf(stderr, "FAIL (bf16_router): could not create mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = tmp_f32_router_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (bf16_router): ref load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (bf16_router): duo load: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_duo.debug_moe_gate_is_bf16(0) || eng_duo.debug_moe_gate_is_bf16(1)) {
+        std::fprintf(stderr, "FAIL (bf16_router): gate0_bf16=%d (exp 1), gate1_bf16=%d (exp 0)\n",
+                     (int)eng_duo.debug_moe_gate_is_bf16(0), (int)eng_duo.debug_moe_gate_is_bf16(1));
+        return false;
+    }
+    const int V = eng_ref.config().vocab_size;
+    for (int step_T : {1, 3}) {
+        eng_ref.reset_slot(0);
+        eng_duo.reset_slot(0);
+        std::vector<int> pf = {5, 11, 17, 23};
+        if (!eng_ref.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+            !eng_duo.forward_tokens(pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (bf16_router T=%d): prefill: %s\n", step_T, err.c_str());
+            return false;
+        }
+        for (int s = 0; s < 4; ++s) {
+            std::vector<int> toks((size_t)step_T);
+            for (int j = 0; j < step_T; ++j) toks[(size_t)j] = 1 + ((s * 7 + j * 5 + 3) % (V - 2));
+            std::vector<float> lr, ld;
+            int gr = -1, gd = -1;
+            if (!eng_ref.forward_tokens(toks.data(), step_T, true, &lr, &gr, err) ||
+                !eng_duo.forward_tokens(toks.data(), step_T, true, &ld, &gd, err)) {
+                std::fprintf(stderr, "FAIL (bf16_router T=%d s=%d): forward: %s\n", step_T, s, err.c_str());
+                return false;
+            }
+            if (!duo_test_detail::logits_bit_equal(ld, lr, "bf16_router_model", s) || gd != gr) return false;
+        }
+    }
+
+    std::printf("[nc_batch_test] PASS bf16_router (block0=BF16, block1=F32)\n");
+    return true;
+}
+
+namespace r4_test_detail {
+
+struct ScopedEnvVar {
+    const char* name = nullptr;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnvVar(const char* env_name, const char* val) : name(env_name) {
+        const char* p = std::getenv(name);
+        if (p) { had_prev = true; prev = p; }
+#if defined(_WIN32)
+        _putenv_s(name, val ? val : "");
+#else
+        if (val) setenv(name, val, 1); else unsetenv(name);
+#endif
+    }
+    ~ScopedEnvVar() {
+#if defined(_WIN32)
+        _putenv_s(name, had_prev ? prev.c_str() : "");
+#else
+        if (had_prev) setenv(name, prev.c_str(), 1); else unsetenv(name);
+#endif
+    }
+};
+
+inline bool run_batch_and_pipe_parity(NcEngine& eng_a, NcEngine& eng_b, const char* tag, bool check_pipe) {
+    const int V = eng_a.config().vocab_size;
+    std::string err;
+
+    // 0) A prompt longer than the six rows of the row-by-row kernels takes the matrix product path.
+    {
+        std::vector<int> pf(12);
+        for (int i = 0; i < 12; ++i) pf[(size_t)i] = 1 + ((i * 7 + 3) % (V - 2));
+        std::vector<float> la, lb;
+        eng_a.reset_slot(0);
+        eng_b.reset_slot(0);
+        if (!eng_a.forward_tokens_slot(0, pf.data(), 12, true, &la, nullptr, err) ||
+            !eng_b.forward_tokens_slot(0, pf.data(), 12, true, &lb, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (%s prompt): %s\n", tag, err.c_str());
+            return false;
+        }
+        if (!duo_test_detail::logits_bit_equal(la, lb, tag, 12)) return false;
+    }
+
+    // 1) forward_batch for T = 2, 3, 4 and, with the projections in two calls, 5, 6, 8
+    for (int T : {2, 3, 4, 5, 6, 8}) {
+        for (int s = 0; s < T; ++s) {
+            eng_a.reset_slot(s);
+            eng_b.reset_slot(s);
+            std::vector<int> pf = {1 + ((s * 13 + 3) % (V - 2)), 1 + ((s * 17 + 7) % (V - 2)),
+                                   1 + ((s * 19 + 11) % (V - 2)), 1 + ((s * 23 + 5) % (V - 2))};
+            if (!eng_a.forward_tokens_slot(s, pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+                !eng_b.forward_tokens_slot(s, pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (%s batch T=%d): prefill slot %d: %s\n", tag, T, s, err.c_str());
+                return false;
+            }
+        }
+        for (int step = 0; step < 2; ++step) {
+            std::vector<int> toks((size_t)T);
+            std::vector<std::vector<float>> la((size_t)T), lb((size_t)T);
+            std::vector<int> ga((size_t)T, -1), gb((size_t)T, -1);
+            std::vector<NcBatchItem> ia((size_t)T), ib((size_t)T);
+            for (int s = 0; s < T; ++s) {
+                toks[(size_t)s] = 1 + ((step * 29 + s * 11 + T * 5) % (V - 2));
+                ia[(size_t)s].slot = s;
+                ia[(size_t)s].token_ids = &toks[(size_t)s];
+                ia[(size_t)s].count = 1;
+                ia[(size_t)s].need_full_logits = true;
+                ia[(size_t)s].out_last_logits = &la[(size_t)s];
+                ia[(size_t)s].out_greedy_id = &ga[(size_t)s];
+                ib[(size_t)s] = ia[(size_t)s];
+                ib[(size_t)s].out_last_logits = &lb[(size_t)s];
+                ib[(size_t)s].out_greedy_id = &gb[(size_t)s];
+            }
+            if (!eng_a.forward_batch(ia, err) || !eng_b.forward_batch(ib, err)) {
+                std::fprintf(stderr, "FAIL (%s batch T=%d step=%d): %s\n", tag, T, step, err.c_str());
+                return false;
+            }
+            for (int s = 0; s < T; ++s) {
+                if (!duo_test_detail::logits_bit_equal(la[(size_t)s], lb[(size_t)s], tag, T * 100 + step * 10 + s) ||
+                    ga[(size_t)s] != gb[(size_t)s]) {
+                    std::fprintf(stderr, "FAIL (%s batch T=%d step=%d slot=%d): ga=%d gb=%d\n",
+                                 tag, T, step, s, ga[(size_t)s], gb[(size_t)s]);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2) Overlapped 2-group pipeline step with 8 chats (2 groups of T=4)
+    if (check_pipe && eng_a.pipeline_active() && eng_b.pipeline_active()) {
+        const int G = 4;
+        const int N = 8;
+        for (int s = 0; s < N; ++s) {
+            eng_a.reset_slot(s);
+            eng_b.reset_slot(s);
+            std::vector<int> pf = {1 + ((s * 11 + 2) % (V - 2)), 1 + ((s * 13 + 9) % (V - 2)),
+                                   1 + ((s * 17 + 4) % (V - 2)), 1 + ((s * 19 + 6) % (V - 2))};
+            if (!eng_a.forward_tokens_slot(s, pf.data(), (int)pf.size(), false, nullptr, nullptr, err) ||
+                !eng_b.forward_tokens_slot(s, pf.data(), (int)pf.size(), false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (%s pipe): prefill slot %d: %s\n", tag, s, err.c_str());
+                return false;
+            }
+        }
+        auto run_pipe_step = [&](NcEngine& eng, int step,
+                                 std::vector<std::vector<float>>& out_l,
+                                 std::vector<int>& out_g) -> bool {
+            out_l.assign((size_t)N, {});
+            out_g.assign((size_t)N, -1);
+            std::vector<int> toks((size_t)N);
+            std::vector<NcBatchItem> g0((size_t)G), g1((size_t)G);
+            for (int i = 0; i < G; ++i) {
+                toks[(size_t)i] = 1 + ((step * 31 + i * 7 + 3) % (V - 2));
+                g0[(size_t)i].slot = i;
+                g0[(size_t)i].token_ids = &toks[(size_t)i];
+                g0[(size_t)i].count = 1;
+                g0[(size_t)i].need_full_logits = true;
+                g0[(size_t)i].out_last_logits = &out_l[(size_t)i];
+                g0[(size_t)i].out_greedy_id = &out_g[(size_t)i];
+
+                toks[(size_t)(G + i)] = 1 + ((step * 37 + (G + i) * 9 + 5) % (V - 2));
+                g1[(size_t)i].slot = G + i;
+                g1[(size_t)i].token_ids = &toks[(size_t)(G + i)];
+                g1[(size_t)i].count = 1;
+                g1[(size_t)i].need_full_logits = true;
+                g1[(size_t)i].out_last_logits = &out_l[(size_t)(G + i)];
+                g1[(size_t)i].out_greedy_id = &out_g[(size_t)(G + i)];
+            }
+            bool s0_ok = false, s1_ok = false;
+            std::string s0_err, s1_err;
+            if (!eng.pipeline_launch_stage0(g0, 0, err)) return false;
+            eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+            if (!s0_ok) { err = s0_err; return false; }
+
+            if (!eng.pipeline_launch_stage1(g0, 0, err)) return false;
+            if (!eng.pipeline_launch_stage0(g1, 1, err)) return false;
+            eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+            if (!s0_ok || !s1_ok) { err = !s0_ok ? s0_err : s1_err; return false; }
+            if (!eng.pipeline_collect_logits(g0, 0, err)) return false;
+
+            if (!eng.pipeline_launch_stage1(g1, 1, err)) return false;
+            eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+            if (!s1_ok) { err = s1_err; return false; }
+            if (!eng.pipeline_collect_logits(g1, 1, err)) return false;
+            return true;
+        };
+        for (int step = 0; step < 3; ++step) {
+            std::vector<std::vector<float>> la, lb;
+            std::vector<int> ga, gb;
+            if (!run_pipe_step(eng_a, step, la, ga) || !run_pipe_step(eng_b, step, lb, gb)) {
+                std::fprintf(stderr, "FAIL (%s pipe step=%d): %s\n", tag, step, err.c_str());
+                return false;
+            }
+            for (int s = 0; s < N; ++s) {
+                if (!duo_test_detail::logits_bit_equal(la[(size_t)s], lb[(size_t)s], tag, 1000 + step * 10 + s) ||
+                    ga[(size_t)s] != gb[(size_t)s]) {
+                    std::fprintf(stderr, "FAIL (%s pipe step=%d slot=%d): ga=%d gb=%d\n",
+                                 tag, step, s, ga[(size_t)s], gb[(size_t)s]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace r4_test_detail
+
+// Round 4 H1: exact-BF16 router in forward_batch (T=2..4) and 8-chat pipeline (2 groups of 4),
+// bit-identical against F32 router on a Q4_K + TQ2_T quantized mini model.
+inline bool test_r4_h1_bf16_router_batch_pipe(const std::string& tmp_r4_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP r4_h1_bf16_router_batch_pipe: no GPU available\n");
+        return true;
+    }
+    if (!duo_test_detail::create_mini_duo_model(tmp_r4_dir, /*f32_router_test=*/true, /*q4k_tq2t_geom=*/true)) {
+        std::fprintf(stderr, "FAIL (r4_h1): could not create quantized mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = tmp_r4_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 8;
+    opts.max_chunk = 64;
+    opts.pipeline = true;
+    opts.quiet = true;
+
+    NcEngine eng_bf16, eng_f32;
+    std::string err;
+    if (!eng_bf16.load(opts, err) || !eng_f32.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (r4_h1): load: %s\n", err.c_str());
+        return false;
+    }
+    if (!eng_bf16.debug_quantize_q4k_tq2t(/*force_f32_router=*/false, /*disable_multi_m24=*/false, err) ||
+        !eng_f32.debug_quantize_q4k_tq2t(/*force_f32_router=*/true, /*disable_multi_m24=*/false, err)) {
+        std::fprintf(stderr, "FAIL (r4_h1): quantize: %s\n", err.c_str());
+        return false;
+    }
+    if (!eng_bf16.debug_moe_gate_is_bf16(0) || eng_bf16.debug_moe_gate_is_bf16(1) ||
+        eng_f32.debug_moe_gate_is_bf16(0) || eng_f32.debug_moe_gate_is_bf16(1)) {
+        std::fprintf(stderr, "FAIL (r4_h1): unexpected gate bf16 flags (bf16: %d,%d; f32: %d,%d)\n",
+                     (int)eng_bf16.debug_moe_gate_is_bf16(0), (int)eng_bf16.debug_moe_gate_is_bf16(1),
+                     (int)eng_f32.debug_moe_gate_is_bf16(0), (int)eng_f32.debug_moe_gate_is_bf16(1));
+        return false;
+    }
+    if (!r4_test_detail::run_batch_and_pipe_parity(eng_bf16, eng_f32, "r4_h1_bf16_router", true)) {
+        return false;
+    }
+    std::printf("[nc_batch_test] PASS r4_h1_bf16_router_batch_pipe (T=2..4 batch + 8-chat pipeline, Q4_K+TQ2_T)\n");
+    return true;
+}
+
+// Round 4 H2: fused nc_moe_router_topk_and_group vs nc_moe_router_topk + nc_moe_route_group
+// for T=2,3,4 with shared experts, score ties, and all rows selecting identical experts.
+inline bool test_r4_h2_topk_and_group() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        std::printf("[nc_batch_test] SKIP r4_h2_topk_and_group: no GPU available\n");
+        return true;
+    }
+    cudaSetDevice(0);
+
+    struct Cfg { int E; int K; };
+    const Cfg cfgs[2] = {{512, 8}, {16, 4}};
+    for (const auto& cfg : cfgs) {
+        const int E = cfg.E;
+        const int K = cfg.K;
+        const int max_T = 4;
+        const int max_tasks = max_T * K;
+
+        float* d_logits = nullptr;
+        float* d_bias = nullptr;
+        uint8_t** d_exp_w1 = nullptr;
+        uint8_t** d_exp_w2 = nullptr;
+        int32_t *d_ids_ref = nullptr, *d_ids_fus = nullptr;
+        float   *d_wts_ref = nullptr, *d_wts_fus = nullptr;
+        GpuExpertGroup *d_grp_ref = nullptr, *d_grp_fus = nullptr;
+        int32_t *d_tt_ref = nullptr, *d_tt_fus = nullptr;
+        float   *d_tw_ref = nullptr, *d_tw_fus = nullptr;
+        int32_t *d_ng_ref = nullptr, *d_ng_fus = nullptr;
+
+        cudaMalloc(&d_logits, (size_t)max_T * E * sizeof(float));
+        cudaMalloc(&d_bias, (size_t)E * sizeof(float));
+        cudaMalloc(&d_exp_w1, (size_t)E * sizeof(uint8_t*));
+        cudaMalloc(&d_exp_w2, (size_t)E * sizeof(uint8_t*));
+        cudaMalloc(&d_ids_ref, (size_t)max_tasks * sizeof(int32_t));
+        cudaMalloc(&d_ids_fus, (size_t)max_tasks * sizeof(int32_t));
+        cudaMalloc(&d_wts_ref, (size_t)max_tasks * sizeof(float));
+        cudaMalloc(&d_wts_fus, (size_t)max_tasks * sizeof(float));
+        cudaMalloc(&d_grp_ref, (size_t)max_tasks * sizeof(GpuExpertGroup));
+        cudaMalloc(&d_grp_fus, (size_t)max_tasks * sizeof(GpuExpertGroup));
+        cudaMalloc(&d_tt_ref, (size_t)max_tasks * sizeof(int32_t));
+        cudaMalloc(&d_tt_fus, (size_t)max_tasks * sizeof(int32_t));
+        cudaMalloc(&d_tw_ref, (size_t)max_tasks * sizeof(float));
+        cudaMalloc(&d_tw_fus, (size_t)max_tasks * sizeof(float));
+        cudaMalloc(&d_ng_ref, sizeof(int32_t));
+        cudaMalloc(&d_ng_fus, sizeof(int32_t));
+
+        std::vector<uint8_t*> h_w1((size_t)E), h_w2((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            h_w1[(size_t)e] = reinterpret_cast<uint8_t*>((uintptr_t)0x100000ULL + (uintptr_t)e * 0x1000ULL);
+            h_w2[(size_t)e] = reinterpret_cast<uint8_t*>((uintptr_t)0x900000ULL + (uintptr_t)e * 0x1000ULL);
+        }
+        cudaMemcpy(d_exp_w1, h_w1.data(), (size_t)E * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_exp_w2, h_w2.data(), (size_t)E * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+
+        bool ok = true;
+        for (int T : {2, 3, 4}) {
+            for (int pat = 0; pat < 3 && ok; ++pat) {
+                for (int bias_in_score = 0; bias_in_score < 2 && ok; ++bias_in_score) {
+                    std::vector<float> h_logits((size_t)T * E, 0.0f);
+                    std::vector<float> h_bias((size_t)E, 0.0f);
+                    uint64_t rng = 0xCAFEBABE12345678ULL ^ ((uint64_t)E << 16) ^ ((uint64_t)T << 8) ^ (uint64_t)pat;
+                    auto rnd = [&]() -> float {
+                        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                        return ((float)((rng >> 40) & 0xFFFFu) / 32768.0f - 1.0f) * 2.0f;
+                    };
+                    for (int e = 0; e < E; ++e) h_bias[(size_t)e] = (pat == 1) ? 0.0f : (rnd() * 0.25f);
+                    for (int t = 0; t < T; ++t) {
+                        for (int e = 0; e < E; ++e) {
+                            if (pat == 0) {
+                                // Shared experts between rows: boost a common subset plus per-row variety.
+                                float v = rnd();
+                                if (e == 3 || e == (E - 2) || e == (E / 2)) v = 2.5f + 0.1f * (float)t;
+                                h_logits[(size_t)t * E + e] = v;
+                            } else if (pat == 1) {
+                                // Exact ties across many experts (including across warp boundaries).
+                                const int bucket = (e + t) % 7;
+                                h_logits[(size_t)t * E + e] = (bucket == 0) ? 1.5f : ((bucket == 1) ? 1.5f : -0.5f);
+                            } else {
+                                // All rows choose the exact same experts.
+                                h_logits[(size_t)t * E + e] = (t == 0) ? rnd() : h_logits[(size_t)e];
+                            }
+                        }
+                    }
+                    cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                    const int n_tasks = T * K;
+                    cudaMemset(d_grp_ref, 0xA5, (size_t)n_tasks * sizeof(GpuExpertGroup));
+                    cudaMemset(d_grp_fus, 0x5A, (size_t)n_tasks * sizeof(GpuExpertGroup));
+                    const float rscale = 1.25f;
+                    const int max_g = 4;
+
+                    nc_moe_router_topk(d_logits, d_bias, d_ids_ref, d_wts_ref, T, E, K, rscale, bias_in_score != 0, 0);
+                    nc_moe_route_group(d_ids_ref, d_wts_ref, d_exp_w1, d_exp_w2, T, E, K, max_g,
+                                       d_grp_ref, d_tt_ref, d_tw_ref, d_ng_ref, 0);
+
+                    const uint64_t n0 = nc_moe_topk_and_group_launches();
+                    nc_moe_router_topk_and_group(d_logits, d_bias, d_ids_fus, d_wts_fus, d_exp_w1, d_exp_w2,
+                                                 T, E, K, rscale, bias_in_score != 0, max_g,
+                                                 d_grp_fus, d_tt_fus, d_tw_fus, d_ng_fus, 0);
+                    cudaDeviceSynchronize();
+#if !defined(STRATA_USE_HIP)
+                    if (nc_moe_topk_and_group_launches() != n0 + 1) {
+                        std::fprintf(stderr, "FAIL (r4_h2): the single kernel did not run (E=%d K=%d T=%d)\n", E, K, T);
+                        ok = false;
+                    }
+#endif
+
+                    std::vector<int32_t> ids_r((size_t)n_tasks), ids_f((size_t)n_tasks);
+                    std::vector<float>   wts_r((size_t)n_tasks), wts_f((size_t)n_tasks);
+                    std::vector<GpuExpertGroup> grp_r((size_t)n_tasks), grp_f((size_t)n_tasks);
+                    std::vector<int32_t> tt_r((size_t)n_tasks), tt_f((size_t)n_tasks);
+                    std::vector<float>   tw_r((size_t)n_tasks), tw_f((size_t)n_tasks);
+                    int32_t ng_r = -1, ng_f = -2;
+
+                    cudaMemcpy(ids_r.data(), d_ids_ref, (size_t)n_tasks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(ids_f.data(), d_ids_fus, (size_t)n_tasks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(wts_r.data(), d_wts_ref, (size_t)n_tasks * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(wts_f.data(), d_wts_fus, (size_t)n_tasks * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(grp_r.data(), d_grp_ref, (size_t)n_tasks * sizeof(GpuExpertGroup), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(grp_f.data(), d_grp_fus, (size_t)n_tasks * sizeof(GpuExpertGroup), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tt_r.data(), d_tt_ref, (size_t)n_tasks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tt_f.data(), d_tt_fus, (size_t)n_tasks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tw_r.data(), d_tw_ref, (size_t)n_tasks * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tw_f.data(), d_tw_fus, (size_t)n_tasks * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&ng_r, d_ng_ref, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&ng_f, d_ng_fus, sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+                    if (ng_r != ng_f ||
+                        std::memcmp(ids_r.data(), ids_f.data(), (size_t)n_tasks * sizeof(int32_t)) != 0 ||
+                        std::memcmp(wts_r.data(), wts_f.data(), (size_t)n_tasks * sizeof(float)) != 0 ||
+                        std::memcmp(tt_r.data(), tt_f.data(), (size_t)n_tasks * sizeof(int32_t)) != 0 ||
+                        std::memcmp(tw_r.data(), tw_f.data(), (size_t)n_tasks * sizeof(float)) != 0 ||
+                        std::memcmp(grp_r.data(), grp_f.data(), (size_t)n_tasks * sizeof(GpuExpertGroup)) != 0) {
+                        std::fprintf(stderr, "FAIL (r4_h2): mismatch for E=%d K=%d T=%d pat=%d bias_sc=%d (ng %d vs %d)\n",
+                                     E, K, T, pat, bias_in_score, ng_r, ng_f);
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_exp_w1); cudaFree(d_exp_w2);
+        cudaFree(d_ids_ref); cudaFree(d_ids_fus); cudaFree(d_wts_ref); cudaFree(d_wts_fus);
+        cudaFree(d_grp_ref); cudaFree(d_grp_fus); cudaFree(d_tt_ref); cudaFree(d_tt_fus);
+        cudaFree(d_tw_ref); cudaFree(d_tw_fus); cudaFree(d_ng_ref); cudaFree(d_ng_fus);
+        if (!ok) return false;
+    }
+    std::printf("[nc_batch_test] PASS r4_h2_topk_and_group (T=2..4, shared/ties/identical)\n");
+    return true;
+}
+
+// Round 4 H3: expert_stream overlap (down_proj + memset during router+topk, TQ experts during mixer+shared)
+// for T=2..4 in batch & 8-chat pipeline, with delay injection to catch any missing event/scratch race.
+inline bool test_r4_h3_expert_stream_overlap(const std::string& tmp_r4_dir) {
+#if defined(STRATA_USE_HIP)
+    (void)tmp_r4_dir;
+    std::printf("[nc_batch_test] SKIP r4_h3_expert_stream_overlap: CUDA-only\n");
+    return true;
+#else
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP r4_h3_expert_stream_overlap: no GPU available\n");
+        return true;
+    }
+    if (!duo_test_detail::create_mini_duo_model(tmp_r4_dir, /*f32_router_test=*/true, /*q4k_tq2t_geom=*/true)) {
+        std::fprintf(stderr, "FAIL (r4_h3): could not create quantized mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = tmp_r4_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 8;
+    opts.max_chunk = 64;
+    opts.pipeline = true;
+    opts.quiet = true;
+
+    NcEngine eng_on, eng_off;
+    std::string err;
+    {
+        r4_test_detail::ScopedEnvVar ev("STRATA_NC_EXPERT_STREAM", "1");
+        if (!eng_on.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (r4_h3): load on: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        r4_test_detail::ScopedEnvVar ev("STRATA_NC_EXPERT_STREAM", "0");
+        if (!eng_off.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (r4_h3): load off: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_on.debug_quantize_q4k_tq2t(false, false, err) ||
+        !eng_off.debug_quantize_q4k_tq2t(false, false, err)) {
+        std::fprintf(stderr, "FAIL (r4_h3): quantize: %s\n", err.c_str());
+        return false;
+    }
+    for (int delay_ms : {0, 1, -1}) {
+        eng_on.debug_set_expert_stream_delay_ms(delay_ms);
+        if (!r4_test_detail::run_batch_and_pipe_parity(eng_on, eng_off, "r4_h3_overlap", true)) {
+            std::fprintf(stderr, "FAIL (r4_h3): parity failed with delay_ms=%d\n", delay_ms);
+            return false;
+        }
+    }
+    eng_on.debug_set_expert_stream_delay_ms(0);
+    if (eng_on.stats().expert_stream_layers == 0 || eng_off.stats().expert_stream_layers != 0) {
+        std::fprintf(stderr, "FAIL (r4_h3): expert_stream_layers on=%llu off=%llu\n",
+                     (unsigned long long)eng_on.stats().expert_stream_layers,
+                     (unsigned long long)eng_off.stats().expert_stream_layers);
+        return false;
+    }
+    std::printf("[nc_batch_test] PASS r4_h3_expert_stream_overlap (layers=%llu, delay 0/+1/-1 ms)\n",
+                (unsigned long long)eng_on.stats().expert_stream_layers);
+    return true;
+#endif
+}
+
+// Round 4 H4: sibling Q4_K/Q6_K projections sharing one x_q8 in a single kernel launch (M=2..4),
+// direct kernel bit-identity (R=2 and R=4, mixed Q4_K+Q6_K) + end-to-end quantized mini model.
+inline bool test_head_share(const std::string& dir) {
+    // Direct unit checks of nc_duo_merge_filter_halves (no GPU needed).
+    {
+        std::string uerr;
+        std::vector<std::pair<float, int>> out;
+        bool used = false;
+        int redo_calls = 0;
+        auto noop_redo = [&](int, float, int&, std::vector<float>&, std::vector<int32_t>&, std::string&) -> bool {
+            ++redo_calls;
+            return true;
+        };
+        // 1. NaN sentinel falls back without redo.
+        {
+            std::vector<float> v0, v1 = {1.0f};
+            std::vector<int32_t> i0, i1 = {0};
+            if (!nc_duo_merge_filter_halves(100, 1.0f, 0.05f, 1024, 1.0f, kNcFilterNanSentinel, v0, i0,
+                                            1.0f, 1, v1, i1, noop_redo, out, used, uerr) || used || redo_calls != 0) {
+                std::fprintf(stderr, "FAIL (head_share unit NaN sentinel)\n");
+                return false;
+            }
+        }
+        // 2. +Inf max falls back without redo.
+        {
+            std::vector<float> v0 = {1.0f}, v1 = {INFINITY};
+            std::vector<int32_t> i0 = {0}, i1 = {0};
+            if (!nc_duo_merge_filter_halves(100, 1.0f, 0.05f, 1024, 1.0f, 1, v0, i0,
+                                            INFINITY, 1, v1, i1, noop_redo, out, used, uerr) || used || redo_calls != 0) {
+                std::fprintf(stderr, "FAIL (head_share unit +Inf)\n");
+                return false;
+            }
+        }
+        // 3. cnt0 == 0 with V0 offset on half 1.
+        {
+            std::vector<float> v0, v1 = {2.0f};
+            std::vector<int32_t> i0, i1 = {5};
+            if (!nc_duo_merge_filter_halves(100, 1.0f, 0.05f, 1024, -1e20f, 0, v0, i0,
+                                            2.0f, 1, v1, i1, noop_redo, out, used, uerr) ||
+                !used || out.size() != 1 || out[0].second != 105 || redo_calls != 0) {
+                std::fprintf(stderr, "FAIL (head_share unit cnt0=0 V0 offset)\n");
+                return false;
+            }
+        }
+        // 4. Both halves overflow (> max_cands): falls back and skips redundant redo on the lower half.
+        {
+            std::vector<float> v0, v1;
+            std::vector<int32_t> i0, i1;
+            if (!nc_duo_merge_filter_halves(100, 1.0f, 0.05f, 1024, 1.0f, 1025, v0, i0,
+                                            2.0f, 1025, v1, i1, noop_redo, out, used, uerr) || used || redo_calls != 0) {
+                std::fprintf(stderr, "FAIL (head_share unit both overflow)\n");
+                return false;
+            }
+        }
+    }
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP head_share: no GPU available\n");
+        return true;
+    }
+    if (!duo_test_detail::create_mini_duo_model(dir, /*f32_router_test=*/false, /*q4k_tq2t_geom=*/true, /*vocab=*/8192)) {
+        std::fprintf(stderr, "FAIL (head_share): could not create mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 8;
+    opts.max_chunk = 64;
+    opts.pipeline = true;
+    opts.quiet = true;
+    std::string err;
+    NcEngine shared, alone;
+    bool loaded = false;
+    {
+        duo_test_detail::ScopedDuoEnv on("1");
+        loaded = shared.load(opts, err) && shared.debug_quantize_q4k_tq2t(false, false, err) &&
+                 shared.debug_duo_reinit(err);  // the quantizer switches duo mode off
+    }
+    if (loaded) {
+        duo_test_detail::ScopedDuoEnv off("0");
+        loaded = alone.load(opts, err) && alone.debug_quantize_q4k_tq2t(false, false, err);
+    }
+    if (!loaded) {
+        std::fprintf(stderr, "FAIL (head_share): load: %s\n", err.c_str());
+        return false;
+    }
+    if (!shared.duo_active() || alone.duo_active() || !shared.pipeline_active() || !alone.pipeline_active()) {
+        if (!two_phys) {
+            std::printf("[nc_batch_test] SKIP head_share: needs two cards\n");
+            return true;
+        }
+        std::fprintf(stderr, "FAIL (head_share): duo %d/%d pipeline %d/%d\n", (int)shared.duo_active(), (int)alone.duo_active(),
+                     (int)shared.pipeline_active(), (int)alone.pipeline_active());
+        return false;
+    }
+    using Cands = std::vector<std::pair<float, int>>;
+    const int V = alone.config().vocab_size;
+    auto check_raw = [&](const Cands& c, const std::vector<float>& lg, float temp, float min_p, const char* tag) -> bool {
+        if (c.empty() == lg.empty()) {
+            std::fprintf(stderr, "FAIL (head_share %s): raw cands=%zu logits=%zu\n", tag, c.size(), lg.size());
+            return false;
+        }
+        if (c.empty()) {
+            if ((int)lg.size() != V) {
+                std::fprintf(stderr, "FAIL (head_share %s): logits size %zu != %d\n", tag, lg.size(), V);
+                return false;
+            }
+            return true;
+        }
+        if ((int)c.size() > 2048) {
+            std::fprintf(stderr, "FAIL (head_share %s): too many cands %zu\n", tag, c.size());
+            return false;
+        }
+        float mx = -INFINITY;
+        std::vector<uint8_t> seen((size_t)V, 0);
+        for (const auto& x : c) {
+            if (!std::isfinite(x.first) || x.second < 0 || x.second >= V || seen[(size_t)x.second]) {
+                std::fprintf(stderr, "FAIL (head_share %s): bad cand (%g, %d)\n", tag, x.first, x.second);
+                return false;
+            }
+            seen[(size_t)x.second] = 1;
+            if (x.first > mx) mx = x.first;
+        }
+        const float raw_cut = mx + temp * std::log(min_p);
+        const float lo_cut = raw_cut - std::max(1e-3f, std::fabs(raw_cut) * 1e-4f);
+        for (const auto& x : c) {
+            if (x.first < lo_cut) {
+                std::fprintf(stderr, "FAIL (head_share %s): cand %g below cut %g\n", tag, x.first, lo_cut);
+                return false;
+            }
+        }
+        return true;
+    };
+    // One engine may hand out candidates and the other full logits (more than 1024 candidates): bring both to one form.
+    auto canon = [&](Cands c, const std::vector<float>& lg, float temp, float min_p) {
+        if (c.empty())
+            for (int i = 0; i < (int)lg.size(); ++i) c.push_back({lg[(size_t)i], i});
+        float mx = -INFINITY;
+        for (const auto& x : c) mx = std::max(mx, x.first);
+        const float cut = mx + temp * std::log(min_p);
+        Cands o;
+        for (const auto& x : c) if (x.first >= cut) o.push_back(x);
+        std::sort(o.begin(), o.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        return o;
+    };
+    struct Out { std::vector<Cands> c; std::vector<std::vector<float>> l; };
+    // Groups of G chats: group A in stage 1 while group B is in stage 0, then B alone in stage 1.
+    auto step = [&](NcEngine& eng, int G, int st, float temp, bool wait, bool fail_s0, Out& out) -> bool {
+        out.c.assign(8, {});
+        out.l.assign(8, {});
+        std::vector<int> toks(8);
+        std::vector<NcBatchItem> a((size_t)G), b((size_t)G);
+        for (int i = 0; i < 2 * G; ++i) {
+            toks[(size_t)i] = 1 + ((st * 311 + i * 97 + 3) % (V - 2));
+            NcBatchItem& it = (i < G) ? a[(size_t)i] : b[(size_t)(i - G)];
+            it.slot = i;
+            it.token_ids = &toks[(size_t)i];
+            it.count = 1;
+            it.need_full_logits = true;
+            it.out_last_logits = &out.l[(size_t)i];
+            it.out_filtered_cands = &out.c[(size_t)i];
+            it.sample_temp = temp * (1.0f + 0.2f * (float)(i % 3));
+            it.sample_min_p = 0.05f;
+        }
+        bool o0 = false, o1 = false;
+        std::string e0, e1;
+        if (!eng.pipeline_launch_stage0(a, 0, err)) return false;
+        eng.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0) { err = e0; return false; }
+        if (!eng.pipeline_launch_stage1(a, 0, err, wait)) return false;
+        if (fail_s0) eng.pipeline_inject_stage_error_once(0);
+        if (!eng.pipeline_launch_stage0(b, 1, err)) return false;
+        eng.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o1 || o0 == fail_s0) { err = "stage0 '" + e0 + "' stage1 '" + e1 + "'"; return false; }
+        if (fail_s0) return eng.pipeline_collect_logits(a, 0, err);
+        // As in the server: the next steps are under way while the results are read.
+        if (!eng.pipeline_launch_stage1(b, 1, err)) return false;
+        const bool got = eng.pipeline_collect_logits(a, 0, err);
+        eng.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!got) return false;
+        if (!o1) { err = e1; return false; }
+        return eng.pipeline_collect_logits(b, 1, err);
+    };
+    int st = 0, n_cands = 0, n_logits = 0, redo_cands = 0;
+    for (int G : {4, 3, 2, 1}) {
+        for (NcEngine* e : {&shared, &alone}) {
+            for (int s = 0; s < 8; ++s) {
+                const int pf[3] = {1 + s, 5 + 3 * s, 9 + 7 * s};
+                e->reset_slot(s);
+                if (!e->forward_tokens_slot(s, pf, 3, false, nullptr, nullptr, err)) {
+                    std::fprintf(stderr, "FAIL (head_share): prefill: %s\n", err.c_str());
+                    return false;
+                }
+            }
+        }
+        // From one candidate to all 8192: one part overflows, is filtered again, or both fall back to full logits.
+        std::vector<float> temps = {0.02f, 0.1f, 0.3f, 1.0f};
+        while (temps.back() < 3000.0f) temps.push_back(temps.back() * 1.15f);
+        for (float temp : temps) {
+            Out x, y;
+            const uint64_t n0 = shared.stats().head_share_steps;
+            const uint64_t r0 = shared.stats().head_share_redos;
+            const bool wait = (st % 4) != 3;
+            if (!step(shared, G, st, temp, wait, false, x) || !step(alone, G, st, temp, false, false, y)) {
+                std::fprintf(stderr, "FAIL (head_share G=%d temp=%g): %s\n", G, temp, err.c_str());
+                return false;
+            }
+            if (wait && shared.stats().head_share_steps != n0 + 1) {
+                std::fprintf(stderr, "FAIL (head_share G=%d temp=%g): the head was not shared\n", G, temp);
+                return false;
+            }
+            int grp_a_cands = 0;
+            for (int i = 0; i < 2 * G; ++i) {
+                const float t = temp * (1.0f + 0.2f * (float)(i % 3));
+                if (!check_raw(x.c[(size_t)i], x.l[(size_t)i], t, 0.05f, "shared") ||
+                    !check_raw(y.c[(size_t)i], y.l[(size_t)i], t, 0.05f, "alone")) {
+                    return false;
+                }
+                (x.c[(size_t)i].empty() ? n_logits : n_cands)++;
+                if (i < G && !x.c[(size_t)i].empty()) ++grp_a_cands;
+                if (canon(x.c[(size_t)i], x.l[(size_t)i], t, 0.05f) != canon(y.c[(size_t)i], y.l[(size_t)i], t, 0.05f)) {
+                    std::fprintf(stderr, "FAIL (head_share G=%d temp=%g chat %d): results differ\n", G, temp, i);
+                    return false;
+                }
+            }
+            const uint64_t dr = shared.stats().head_share_redos - r0;
+            if (dr > 0 && (int)dr > G - grp_a_cands) {
+                redo_cands += (int)dr - (G - grp_a_cands);
+            }
+            ++st;
+        }
+    }
+    const uint64_t redos = shared.stats().head_share_redos;
+    if (n_cands == 0 || n_logits == 0 || redos == 0 || redo_cands == 0 || alone.stats().head_share_steps != 0) {
+        std::fprintf(stderr, "FAIL (head_share): cases missed (candidates %d, full logits %d, filtered again %llu, redo cands %d)\n",
+                     n_cands, n_logits, (unsigned long long)redos, redo_cands);
+        return false;
+    }
+    // An error in stage 0 leaves the group in stage 1 its results.
+    Out x, y;
+    if (!step(shared, 4, st, 0.3f, true, true, x) || !step(alone, 4, st, 0.3f, false, true, y)) {
+        std::fprintf(stderr, "FAIL (head_share stage 0 error): %s\n", err.c_str());
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const float t = 0.3f * (1.0f + 0.2f * (float)(i % 3));
+        if (canon(x.c[(size_t)i], x.l[(size_t)i], t, 0.05f) != canon(y.c[(size_t)i], y.l[(size_t)i], t, 0.05f)) {
+            std::fprintf(stderr, "FAIL (head_share stage 0 error): results differ\n");
+            return false;
+        }
+    }
+    // Cancel hint releases stage 1 immediately when no stage 0 follows.
+    {
+        std::vector<int> toks = {11, 23, 37, 43};
+        Out cx, cy;
+        cx.c.assign(2, {}); cx.l.assign(2, {});
+        cy.c.assign(2, {}); cy.l.assign(2, {});
+        auto run_cancel = [&](NcEngine& eng, Out& out, bool expect_s0) -> bool {
+            std::vector<NcBatchItem> a(2), b(2);
+            for (int i = 0; i < 2; ++i) {
+                a[(size_t)i].slot = i;
+                a[(size_t)i].token_ids = &toks[(size_t)i];
+                a[(size_t)i].count = 1;
+                a[(size_t)i].need_full_logits = true;
+                a[(size_t)i].out_last_logits = &out.l[(size_t)i];
+                a[(size_t)i].out_filtered_cands = &out.c[(size_t)i];
+                a[(size_t)i].sample_temp = 0.3f;
+                a[(size_t)i].sample_min_p = 0.05f;
+                b[(size_t)i].slot = 2 + i;
+                b[(size_t)i].token_ids = &toks[(size_t)(2 + i)];
+                b[(size_t)i].count = 1;
+            }
+            bool o0 = false, o1 = false;
+            std::string e0, e1;
+            if (!eng.pipeline_launch_stage0(a, 0, err)) return false;
+            eng.pipeline_wait_stages(o0, e0, o1, e1);
+            if (!o0) { err = e0; return false; }
+            if (!eng.pipeline_launch_stage1(a, 0, err, expect_s0)) return false;
+            // A stage 0 that comes after the cancel must not share the head any more.
+            if (expect_s0) eng.pipeline_cancel_head_share();
+            if (!eng.pipeline_launch_stage0(b, 1, err)) return false;
+            eng.pipeline_wait_stages(o0, e0, o1, e1);
+            if (!o0 || !o1) { err = "stage0 '" + e0 + "' stage1 '" + e1 + "'"; return false; }
+            if (!eng.pipeline_collect_logits(a, 0, err)) return false;
+            if (!eng.pipeline_launch_stage1(b, 1, err)) return false;
+            eng.pipeline_wait_stages(o0, e0, o1, e1);
+            if (!o1) err = e1;
+            return o1;
+        };
+        const uint64_t s_before = shared.stats().head_share_steps;
+        if (!run_cancel(shared, cx, true) || !run_cancel(alone, cy, false)) {
+            std::fprintf(stderr, "FAIL (head_share cancel): %s\n", err.c_str());
+            return false;
+        }
+        if (shared.stats().head_share_steps != s_before) {
+            std::fprintf(stderr, "FAIL (head_share cancel): head was shared after cancel\n");
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!check_raw(cx.c[(size_t)i], cx.l[(size_t)i], 0.3f, 0.05f, "cancel") ||
+                canon(cx.c[(size_t)i], cx.l[(size_t)i], 0.3f, 0.05f) != canon(cy.c[(size_t)i], cy.l[(size_t)i], 0.3f, 0.05f)) {
+                std::fprintf(stderr, "FAIL (head_share cancel): results differ\n");
+                return false;
+            }
+        }
+    }
+    // Stage 1 error after AGREED must not deadlock stage 0.
+    {
+        std::vector<int> toks = {17, 29, 31, 41};
+        Out sx;
+        sx.c.assign(4, {}); sx.l.assign(4, {});
+        std::vector<NcBatchItem> a(2), b(2);
+        for (int i = 0; i < 4; ++i) {
+            NcBatchItem& it = (i < 2) ? a[(size_t)i] : b[(size_t)(i - 2)];
+            it.slot = i;
+            it.token_ids = &toks[(size_t)i];
+            it.count = 1;
+            it.need_full_logits = true;
+            it.out_last_logits = &sx.l[(size_t)i];
+            it.out_filtered_cands = &sx.c[(size_t)i];
+            it.sample_temp = 0.3f;
+            it.sample_min_p = 0.05f;
+        }
+        bool o0 = false, o1 = false;
+        std::string e0, e1;
+        if (!shared.pipeline_launch_stage0(a, 0, err)) {
+            std::fprintf(stderr, "FAIL (head_share s1 error): %s\n", err.c_str());
+            return false;
+        }
+        shared.pipeline_wait_stages(o0, e0, o1, e1);
+        shared.pipeline_inject_stage_error_once(1);
+        if (!o0 || !shared.pipeline_launch_stage1(a, 0, err, true) || !shared.pipeline_launch_stage0(b, 1, err)) {
+            std::fprintf(stderr, "FAIL (head_share s1 error launch): %s\n", err.c_str());
+            return false;
+        }
+        shared.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0 || o1) {
+            std::fprintf(stderr, "FAIL (head_share s1 error): expected o0=1 o1=0, got o0=%d o1=%d\n", (int)o0, (int)o1);
+            return false;
+        }
+    }
+    std::printf("[nc_batch_test] PASS head_share (%llu shared steps, %d candidate lists, %d full logits, %llu filtered again, %d redo cands)\n",
+                (unsigned long long)shared.stats().head_share_steps, n_cands, n_logits, (unsigned long long)redos, redo_cands);
+    return true;
+}
+
+// Direct bit-identity tests for batched GDP conv1d, batched GDP recurrence, and batched kvarn5 index append (T=1..4).
+inline bool test_pipeline_early_queue(const std::string& dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP pipeline_early_queue: no GPU available\n");
+        return true;
+    }
+    if (!duo_test_detail::create_mini_duo_model(dir, /*f32_router_test=*/false, /*q4k_tq2t_geom=*/true, /*vocab=*/8192)) {
+        std::fprintf(stderr, "FAIL (pipeline_early_queue): could not create mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 8;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    std::string err;
+    NcEngine pipe, ref;
+    {
+        duo_test_detail::ScopedDuoEnv on("1");
+        opts.pipeline = true;
+        if (!pipe.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): load pipe: %s\n", err.c_str());
+            return false;
+        }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv off("0");
+        opts.pipeline = false;
+        if (!ref.load(opts, err)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): load ref: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!pipe.pipeline_active()) {
+        std::printf("[nc_batch_test] SKIP pipeline_early_queue: pipeline not active\n");
+        return true;
+    }
+
+    auto prefill_all = [&](const std::vector<int>& slots_list) -> bool {
+        for (int s : slots_list) {
+            const int pf[3] = {3 + s * 5, 11 + s * 7, 29 + s * 13};
+            pipe.reset_slot(s);
+            ref.reset_slot(s);
+            if (!pipe.forward_tokens_slot(s, pf, 3, false, nullptr, nullptr, err) ||
+                !ref.forward_tokens_slot(s, pf, 3, false, nullptr, nullptr, err)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Part 1: 24 overlapped ticks with changing group sizes (4, 3, 2, 1) and HeadShare active,
+    // compared bit-for-bit against sequential forward_batch_slots on the exact same groups.
+    if (!prefill_all({0, 1, 2, 3, 4, 5, 6, 7})) {
+        std::fprintf(stderr, "FAIL (pipeline_early_queue): prefill: %s\n", err.c_str());
+        return false;
+    }
+    struct Grp {
+        int buf = 0;
+        std::vector<int> slots;
+        std::vector<int> toks;
+        std::vector<std::vector<float>> logits;
+        std::vector<std::vector<std::pair<float, int>>> cands;
+        std::vector<NcBatchItem> items;
+        bool active() const { return !slots.empty(); }
+        void clear() { slots.clear(); toks.clear(); logits.clear(); cands.clear(); items.clear(); }
+    };
+    int cur_tok[8] = {17, 23, 31, 41, 53, 61, 71, 83};
+    auto build_grp = [&](const std::vector<int>& sls, int buf, Grp& g) {
+        g.clear();
+        g.buf = buf;
+        g.slots = sls;
+        g.toks.resize(sls.size());
+        g.logits.resize(sls.size());
+        g.cands.resize(sls.size());
+        g.items.resize(sls.size());
+        for (size_t i = 0; i < sls.size(); ++i) {
+            const int s = sls[i];
+            g.toks[i] = cur_tok[s];
+            auto& it = g.items[i];
+            it.slot = s;
+            it.token_ids = &g.toks[i];
+            it.count = 1;
+            it.need_full_logits = true;
+            it.out_last_logits = &g.logits[i];
+            it.out_filtered_cands = &g.cands[i];
+            it.sample_temp = 0.3f + 0.05f * (float)(s % 4);
+            it.sample_min_p = 0.05f;
+        }
+    };
+    auto canon = [](const std::vector<std::pair<float, int>>& c, const std::vector<float>& l, float temp, float min_p) {
+        std::vector<std::pair<int, uint32_t>> out;
+        if (!c.empty()) {
+            out.reserve(c.size());
+            for (const auto& kv : c) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &kv.first, 4);
+                out.push_back({kv.second, bits});
+            }
+        } else if (!l.empty()) {
+            float mx = l[0];
+            for (float v : l) if (v > mx) mx = v;
+            const float cut = mx + temp * std::log(min_p);
+            for (size_t i = 0; i < l.size(); ++i) {
+                if (l[i] >= cut) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &l[i], 4);
+                    out.push_back({(int)i, bits});
+                }
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    auto check_against_ref = [&](const Grp& g) -> bool {
+        const size_t n = g.slots.size();
+        std::vector<std::vector<float>> rl(n);
+        std::vector<std::vector<std::pair<float, int>>> rc(n);
+        std::vector<NcBatchItem> ritems(n);
+        for (size_t i = 0; i < n; ++i) {
+            ritems[i] = g.items[i];
+            ritems[i].out_last_logits = &rl[i];
+            ritems[i].out_filtered_cands = &rc[i];
+        }
+        if (!ref.forward_batch(ritems, err)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): ref forward: %s\n", err.c_str());
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const auto cp = canon(g.cands[i], g.logits[i], g.items[i].sample_temp, g.items[i].sample_min_p);
+            const auto cr = canon(rc[i], rl[i], g.items[i].sample_temp, g.items[i].sample_min_p);
+            if (cp.empty() || cp != cr) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue): bit mismatch on slot %d\n", g.slots[i]);
+                return false;
+            }
+            cur_tok[g.slots[i]] = (cp[0].first + 13 + g.slots[i]) % 8192;
+        }
+        return true;
+    };
+
+    // Alternating disjoint groups with changing sizes across 24 ticks.
+    const std::vector<std::vector<int>> schedule = {
+        {0, 1, 2, 3}, {4, 5, 6, 7},
+        {0, 1, 2},    {4, 5, 6, 7},
+        {0, 1, 2},    {4, 5, 6},
+        {0, 1},       {4, 5, 6},
+        {0, 1},       {4, 5},
+        {0},          {4, 5},
+        {0},          {4},
+        {0, 1},       {4, 5, 6},
+        {0, 1, 2},    {4, 5, 6, 7},
+        {0, 1, 2, 3}, {4, 5, 6, 7},
+        {0, 1, 2, 3}, {4, 5},
+        {0, 1},       {4, 5, 6, 7},
+    };
+    Grp inflight, prev;
+    int next_buf = 0;
+    {
+        build_grp(schedule[0], next_buf, inflight);
+        if (!pipe.pipeline_launch_stage0(inflight.items, next_buf, err)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): prime s0: %s\n", err.c_str());
+            return false;
+        }
+        bool o0 = false, o1 = false; std::string e0, e1;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0) { std::fprintf(stderr, "FAIL (pipeline_early_queue): prime wait: %s\n", e0.c_str()); return false; }
+        next_buf = 1 - next_buf;
+    }
+    for (size_t t = 1; t < schedule.size(); ++t) {
+        if (!pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err, /*expect_stage0=*/true)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): tick %zu s1: %s\n", t, err.c_str());
+            return false;
+        }
+        if (prev.active()) {
+            if (!pipe.pipeline_collect_logits(prev.items, prev.buf, err) || !check_against_ref(prev)) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue): tick %zu collect: %s\n", t, err.c_str());
+                return false;
+            }
+            prev.clear();
+        }
+        Grp next_pg;
+        build_grp(schedule[t], next_buf, next_pg);
+        if (!pipe.pipeline_launch_stage0(next_pg.items, next_buf, err)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): tick %zu s0: %s\n", t, err.c_str());
+            return false;
+        }
+        bool o0 = false, o1 = false; std::string e0, e1;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0 || !o1) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): tick %zu wait o0=%d(%s) o1=%d(%s)\n",
+                         t, (int)o0, e0.c_str(), (int)o1, e1.c_str());
+            return false;
+        }
+        prev = std::move(inflight);
+        inflight = std::move(next_pg);
+        next_buf = 1 - next_buf;
+    }
+    // Drain final two groups.
+    if (!pipe.pipeline_launch_stage1(inflight.items, inflight.buf, err, false)) return false;
+    if (prev.active()) {
+        if (!pipe.pipeline_collect_logits(prev.items, prev.buf, err) || !check_against_ref(prev)) return false;
+        prev.clear();
+    }
+    {
+        bool o0 = false, o1 = false; std::string e0, e1;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o1) return false;
+    }
+    if (!pipe.pipeline_collect_logits(inflight.items, inflight.buf, err) || !check_against_ref(inflight)) return false;
+    inflight.clear();
+    if (two_phys && pipe.stats().head_share_steps == 0) {
+        std::fprintf(stderr, "FAIL (pipeline_early_queue): expected head_share_steps > 0 on 2 cards\n");
+        return false;
+    }
+
+    // Part 2: injected error in Stage 0 invalidates only Stage 0's chats; Stage 1's chats stay intact and bit-exact.
+    if (!prefill_all({0, 1, 2, 3, 4, 5})) return false;
+    {
+        Grp ga, gb;
+        build_grp({0, 1, 2}, 0, ga);
+        build_grp({3, 4, 5}, 1, gb);
+        bool o0 = false, o1 = false; std::string e0, e1;
+        if (!pipe.pipeline_launch_stage0(ga.items, 0, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0) return false;
+        if (!pipe.pipeline_launch_stage1(ga.items, 0, err, true)) return false;
+        pipe.pipeline_inject_stage_error_once(0);
+        if (!pipe.pipeline_launch_stage0(gb.items, 1, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (o0 || !o1) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue s0 err): expected o0=0 o1=1, got o0=%d o1=%d\n", (int)o0, (int)o1);
+            return false;
+        }
+        if (!pipe.pipeline_collect_logits(ga.items, 0, err) || !check_against_ref(ga)) return false;
+        for (int s : ga.slots) {
+            if (pipe.slot_pos(s) != 4) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue s0 err): intact slot %d pos=%d\n", s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+        for (int s : gb.slots) {
+            if (pipe.slot_pos(s) != 0) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue s0 err): failed slot %d not reset (pos=%d)\n", s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+    }
+
+    // Part 3: injected error in Stage 1 invalidates only Stage 1's chats; Stage 0's chats finish Stage 1 bit-exact.
+    if (!prefill_all({0, 1, 2, 3})) return false;
+    {
+        Grp ga, gb;
+        build_grp({0, 1}, 0, ga);
+        build_grp({2, 3}, 1, gb);
+        bool o0 = false, o1 = false; std::string e0, e1;
+        if (!pipe.pipeline_launch_stage0(ga.items, 0, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0) return false;
+        pipe.pipeline_inject_stage_error_once(1);
+        if (!pipe.pipeline_launch_stage1(ga.items, 0, err, true)) return false;
+        if (!pipe.pipeline_launch_stage0(gb.items, 1, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0 || o1) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue s1 err): expected o0=1 o1=0, got o0=%d o1=%d\n", (int)o0, (int)o1);
+            return false;
+        }
+        for (int s : ga.slots) {
+            if (pipe.slot_pos(s) != 0) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue s1 err): failed slot %d not reset (pos=%d)\n", s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+        if (!pipe.pipeline_launch_stage1(gb.items, 1, err, false)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o1 || !pipe.pipeline_collect_logits(gb.items, 1, err) || !check_against_ref(gb)) return false;
+        for (int s : gb.slots) {
+            if (pipe.slot_pos(s) != 4) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue s1 err): surviving slot %d pos=%d\n", s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+    }
+
+    // Part 4: HeadShare row controller moves both up and down and respects deadband and bounds.
+    {
+        int rows = 4096;
+        double ema = 0.0;
+        for (int i = 0; i < 10; ++i) {
+            nc_head_share_update_rows(0.05, 1024, 8192, 512, ema, rows);
+        }
+        if (rows != 4096) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): controller moved inside deadband (rows=%d)\n", rows);
+            return false;
+        }
+        for (int i = 0; i < 32; ++i) {
+            nc_head_share_update_rows(nc_head_share_late1_ms(8.2, 0.4, 9.6, 1.4), 1024, 8192, 512, ema, rows);
+        }
+        if (rows != 8192) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): controller did not move up to max (rows=%d)\n", rows);
+            return false;
+        }
+        for (int i = 0; i < 64; ++i) {
+            nc_head_share_update_rows(nc_head_share_late1_ms(8.9, 1.0, 8.6, 0.4), 1024, 8192, 512, ema, rows);
+        }
+        if (rows != 1024) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue): controller did not move down to min (rows=%d)\n", rows);
+            return false;
+        }
+        // Two cards whose whole head takes 1.4 ms: the row share settles where both work equally long, from either side.
+        for (int start : {1024, 8192}) {
+            rows = start;
+            ema = 0.0;
+            for (int i = 0; i < 400; ++i) {
+                const double h0 = 1.4 * rows / 16384.0, h1 = 1.4 - h0;
+                nc_head_share_update_rows(nc_head_share_late1_ms(8.9, h0, 8.2 + h1, h1), 1024, 8192, 512, ema, rows);
+            }
+            const double diff = 8.2 + 1.4 - 8.9 - 2.8 * rows / 16384.0;
+            if (std::fabs(diff) > 0.21) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue): row share settled at %d, %.2f ms apart\n", rows, diff);
+                return false;
+            }
+            // Card 0 also waits 0.4 ms for the host in every tick: card 1 gets that much more work.
+            for (int i = 0; i < 400; ++i) {
+                const double h0 = 1.4 * rows / 16384.0, h1 = 1.4 - h0;
+                nc_head_share_update_rows(nc_head_share_late1_ms(8.9, h0, 8.2 + h1, h1, 0.4), 1024, 8192, 512, ema, rows);
+            }
+            const double diff_host = 8.2 + 1.4 - 8.9 - 0.4 - 2.8 * rows / 16384.0;
+            if (std::fabs(diff_host) > 0.21) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue): with host time the row share settled at %d, %.2f ms apart\n", rows, diff_host);
+                return false;
+            }
+        }
+    }
+
+    // Part 5: late errors in retire (Stage 1 and Stage 0) fail and reset only the affected group.
+    for (int late_stage : {1, 0}) {
+        if (!prefill_all({0, 1, 2, 3})) return false;
+        Grp ga, gb;
+        build_grp({0, 1}, 0, ga);
+        build_grp({2, 3}, 1, gb);
+        bool o0 = false, o1 = false; std::string e0, e1;
+        if (!pipe.pipeline_launch_stage0(ga.items, 0, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0) return false;
+        if (!pipe.pipeline_launch_stage1(ga.items, 0, err, true)) return false;
+        if (!pipe.pipeline_launch_stage0(gb.items, 1, err)) return false;
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o0 || !o1) return false;
+        pipe.pipeline_inject_late_error_once(late_stage);
+        if (!pipe.pipeline_launch_stage1(gb.items, 1, err, false)) return false;
+        std::string cerr;
+        if (pipe.pipeline_collect_logits(ga.items, 0, cerr)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue late s%d err): collect unexpectedly succeeded\n", late_stage);
+            return false;
+        }
+        for (int s : ga.slots) {
+            if (pipe.slot_pos(s) != 0) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue late s%d err): slot %d not reset (pos=%d)\n",
+                             late_stage, s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+        pipe.pipeline_wait_stages(o0, e0, o1, e1);
+        if (!o1 || !pipe.pipeline_collect_logits(gb.items, 1, err) || !check_against_ref(gb)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue late s%d err): surviving group failed: %s\n",
+                         late_stage, err.c_str());
+            return false;
+        }
+        for (int s : gb.slots) {
+            if (pipe.slot_pos(s) != 4) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue late s%d err): surviving slot %d pos=%d\n",
+                             late_stage, s, pipe.slot_pos(s));
+                return false;
+            }
+        }
+    }
+
+    // Part 6: expert profile parity on a model with MoE on both cards (blocks 0 and 2).
+    {
+        const std::string eprof_dir = dir + "_eprof";
+        if (!pipe_test_detail::create_mini_pipeline_moe_model(eprof_dir, /*q4k_tq2t_geom=*/true)) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): could not create mini MoE model\n");
+            return false;
+        }
+        NcEngineOpts ep_opts;
+        ep_opts.model_dir = eprof_dir;
+        ep_opts.gpu_ids = gids;
+        ep_opts.split_block = 2;
+        ep_opts.max_ctx = 128;
+        ep_opts.max_slots = 8;
+        ep_opts.max_chunk = 64;
+        ep_opts.quiet = true;
+        NcEngine ep_pipe, ep_ref;
+        {
+            duo_test_detail::ScopedDuoEnv off("0");
+            ep_opts.pipeline = true;
+            ep_opts.expert_profile = eprof_dir + "/pipe.eprof";
+            if (!ep_pipe.load(ep_opts, err) || !ep_pipe.debug_quantize_q4k_tq2t(false, false, err)) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): load/quant pipe: %s\n", err.c_str());
+                return false;
+            }
+            ep_opts.pipeline = false;
+            ep_opts.expert_profile = eprof_dir + "/ref.eprof";
+            if (!ep_ref.load(ep_opts, err) || !ep_ref.debug_quantize_q4k_tq2t(false, false, err)) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): load/quant ref: %s\n", err.c_str());
+                return false;
+            }
+        }
+        if (!ep_pipe.pipeline_active()) {
+            std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): pipeline not active\n");
+            return false;
+        }
+        {
+            for (int s = 0; s < 8; ++s) {
+                const int pf[2] = {3 + s * 5, 11 + s * 7};
+                if (!ep_pipe.forward_tokens_slot(s, pf, 2, false, nullptr, nullptr, err) ||
+                    !ep_ref.forward_tokens_slot(s, pf, 2, false, nullptr, nullptr, err)) {
+                    std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): prefill: %s\n", err.c_str());
+                    return false;
+                }
+            }
+            int ep_tok[8] = {5, 13, 21, 29, 37, 45, 53, 61};
+            auto build_ep = [&](const std::vector<int>& sls, int buf, Grp& g) {
+                g.clear(); g.buf = buf; g.slots = sls;
+                g.toks.resize(sls.size()); g.logits.resize(sls.size()); g.items.resize(sls.size());
+                for (size_t i = 0; i < sls.size(); ++i) {
+                    g.toks[i] = ep_tok[sls[i]];
+                    g.items[i].slot = sls[i];
+                    g.items[i].token_ids = &g.toks[i];
+                    g.items[i].count = 1;
+                    g.items[i].need_full_logits = true;
+                    g.items[i].out_last_logits = &g.logits[i];
+                }
+            };
+            auto step_ep_ref = [&](const Grp& g) -> bool {
+                std::vector<std::vector<float>> rl(g.slots.size());
+                std::vector<NcBatchItem> ri = g.items;
+                for (size_t i = 0; i < ri.size(); ++i) ri[i].out_last_logits = &rl[i];
+                if (!ep_ref.forward_batch(ri, err)) return false;
+                for (size_t i = 0; i < g.slots.size(); ++i) {
+                    ep_tok[g.slots[i]] = (ep_tok[g.slots[i]] + 7 + g.slots[i]) % 128;
+                }
+                return true;
+            };
+            const std::vector<std::vector<int>> ep_sched = {
+                {0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 2, 3}, {4, 5, 6, 7},
+                {0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 2, 3}, {4, 5, 6, 7},
+            };
+            Grp ep_in, ep_pr;
+            int ep_nb = 0;
+            build_ep(ep_sched[0], ep_nb, ep_in);
+            if (!ep_pipe.pipeline_launch_stage0(ep_in.items, ep_nb, err)) return false;
+            bool o0 = false, o1 = false; std::string e0, e1;
+            ep_pipe.pipeline_wait_stages(o0, e0, o1, e1);
+            if (!o0) return false;
+            ep_nb = 1 - ep_nb;
+            for (size_t t = 1; t < ep_sched.size(); ++t) {
+                if (!ep_pipe.pipeline_launch_stage1(ep_in.items, ep_in.buf, err, true)) return false;
+                if (ep_pr.active()) {
+                    if (!ep_pipe.pipeline_collect_logits(ep_pr.items, ep_pr.buf, err) || !step_ep_ref(ep_pr)) return false;
+                    ep_pr.clear();
+                }
+                Grp ep_nx;
+                build_ep(ep_sched[t], ep_nb, ep_nx);
+                if (!ep_pipe.pipeline_launch_stage0(ep_nx.items, ep_nb, err)) return false;
+                ep_pipe.pipeline_wait_stages(o0, e0, o1, e1);
+                if (!o0 || !o1) return false;
+                ep_pr = std::move(ep_in);
+                ep_in = std::move(ep_nx);
+                ep_nb = 1 - ep_nb;
+            }
+            if (!ep_pipe.pipeline_launch_stage1(ep_in.items, ep_in.buf, err, false)) return false;
+            if (ep_pr.active()) {
+                if (!ep_pipe.pipeline_collect_logits(ep_pr.items, ep_pr.buf, err) || !step_ep_ref(ep_pr)) return false;
+                ep_pr.clear();
+            }
+            ep_pipe.pipeline_wait_stages(o0, e0, o1, e1);
+            if (!o1 || !ep_pipe.pipeline_collect_logits(ep_in.items, ep_in.buf, err) || !step_ep_ref(ep_in)) return false;
+            if (ep_pipe.stats().gpu_route_layers == 0) {
+                std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): gpu_route_layers == 0\n");
+                return false;
+            }
+            for (int blk : {0, 2}) {
+                std::vector<uint64_t> ph_p, ph_r;
+                if (!ep_pipe.debug_moe_layer_counters(blk, &ph_p, nullptr, nullptr) ||
+                    !ep_ref.debug_moe_layer_counters(blk, &ph_r, nullptr, nullptr)) {
+                    std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): counters unavailable on block %d\n", blk);
+                    return false;
+                }
+                uint64_t sum = 0;
+                for (uint64_t v : ph_p) sum += v;
+                if (sum == 0 || ph_p != ph_r) {
+                    std::fprintf(stderr, "FAIL (pipeline_early_queue eprof): profile_hits mismatch on block %d (sum=%llu)\n",
+                                 blk, (unsigned long long)sum);
+                    return false;
+                }
+            }
+        }
+        ep_pipe.unload();
+        ep_ref.unload();
+        std::error_code ec;
+        std::filesystem::remove_all(eprof_dir, ec);
+    }
+
+    std::printf("[nc_batch_test] PASS pipeline_early_queue (24 ticks, head_share_steps=%llu)\n",
+                (unsigned long long)pipe.stats().head_share_steps);
+    return true;
+}
+
+inline bool test_batched_decode_kernels() {
+    using batch_test_detail::f32_to_bf16;
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+        std::printf("[nc_batch_test] SKIP batched_decode_kernels: no GPU available\n");
+        return true;
+    }
+    cudaSetDevice(0);
+    std::mt19937 rng(20261224u);
+    auto rand_bf16 = [&](size_t n) {
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = f32_to_bf16(dist(rng));
+        return v;
+    };
+    auto rand_f32 = [&](size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> dist(lo, hi);
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+        return v;
+    };
+
+    // 1. nc_gdp_conv1d_silu_qkv_batch vs per-slot nc_gdp_conv1d_silu_qkv (T=1..4)
+    {
+        const int dq = 256, dk = 768, dv = 384;
+        const uint64_t l0 = nc_gdp_conv1d_batch_launches();
+        for (int B = 1; B <= 4; ++B) {
+            auto h_qi = rand_bf16((size_t)B * dq), h_ki = rand_bf16((size_t)B * dk), h_vi = rand_bf16((size_t)B * dv);
+            auto h_qw = rand_bf16((size_t)dq * 4), h_kw = rand_bf16((size_t)dk * 4), h_vw = rand_bf16((size_t)dv * 4);
+            std::vector<std::vector<uint16_t>> h_qst(B), h_kst(B), h_vst(B);
+            for (int b = 0; b < B; ++b) {
+                h_qst[b] = rand_bf16((size_t)dq * 3);
+                h_kst[b] = rand_bf16((size_t)dk * 3);
+                h_vst[b] = rand_bf16((size_t)dv * 3);
+            }
+            __nv_bfloat16 *d_qi, *d_ki, *d_vi, *d_qw, *d_kw, *d_vw;
+            __nv_bfloat16 *d_qo_ref, *d_ko_ref, *d_vo_ref, *d_qo_bat, *d_ko_bat, *d_vo_bat;
+            __nv_bfloat16 *d_qst_ref[4] = {}, *d_kst_ref[4] = {}, *d_vst_ref[4] = {};
+            __nv_bfloat16 *d_qst_bat[4] = {}, *d_kst_bat[4] = {}, *d_vst_bat[4] = {};
+            cudaMalloc(&d_qi, h_qi.size() * 2); cudaMemcpy(d_qi, h_qi.data(), h_qi.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_ki, h_ki.size() * 2); cudaMemcpy(d_ki, h_ki.data(), h_ki.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_vi, h_vi.size() * 2); cudaMemcpy(d_vi, h_vi.data(), h_vi.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_qw, h_qw.size() * 2); cudaMemcpy(d_qw, h_qw.data(), h_qw.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_kw, h_kw.size() * 2); cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_vw, h_vw.size() * 2); cudaMemcpy(d_vw, h_vw.data(), h_vw.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&d_qo_ref, h_qi.size() * 2); cudaMalloc(&d_qo_bat, h_qi.size() * 2);
+            cudaMalloc(&d_ko_ref, h_ki.size() * 2); cudaMalloc(&d_ko_bat, h_ki.size() * 2);
+            cudaMalloc(&d_vo_ref, h_vi.size() * 2); cudaMalloc(&d_vo_bat, h_vi.size() * 2);
+            for (int b = 0; b < B; ++b) {
+                cudaMalloc(&d_qst_ref[b], h_qst[b].size() * 2); cudaMemcpy(d_qst_ref[b], h_qst[b].data(), h_qst[b].size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_kst_ref[b], h_kst[b].size() * 2); cudaMemcpy(d_kst_ref[b], h_kst[b].data(), h_kst[b].size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_vst_ref[b], h_vst[b].size() * 2); cudaMemcpy(d_vst_ref[b], h_vst[b].data(), h_vst[b].size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_qst_bat[b], h_qst[b].size() * 2); cudaMemcpy(d_qst_bat[b], h_qst[b].data(), h_qst[b].size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_kst_bat[b], h_kst[b].size() * 2); cudaMemcpy(d_kst_bat[b], h_kst[b].data(), h_kst[b].size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_vst_bat[b], h_vst[b].size() * 2); cudaMemcpy(d_vst_bat[b], h_vst[b].data(), h_vst[b].size() * 2, cudaMemcpyHostToDevice);
+                nc_gdp_conv1d_silu_qkv(d_qi + (size_t)b * dq, d_qo_ref + (size_t)b * dq, d_qst_ref[b], d_qw, dq,
+                                       d_ki + (size_t)b * dk, d_ko_ref + (size_t)b * dk, d_kst_ref[b], d_kw, dk,
+                                       d_vi + (size_t)b * dv, d_vo_ref + (size_t)b * dv, d_vst_ref[b], d_vw, dv, 1, nullptr);
+            }
+            nc_gdp_conv1d_silu_qkv_batch(d_qi, d_qo_bat, d_qst_bat, d_qw, dq,
+                                         d_ki, d_ko_bat, d_kst_bat, d_kw, dk,
+                                         d_vi, d_vo_bat, d_vst_bat, d_vw, dv, B, nullptr);
+            cudaDeviceSynchronize();
+            auto cmp_u16 = [](const void* a, const void* b, size_t n) {
+                std::vector<uint16_t> ha(n), hb(n);
+                cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost);
+                return ha == hb;
+            };
+            bool ok = cmp_u16(d_qo_ref, d_qo_bat, h_qi.size()) &&
+                      cmp_u16(d_ko_ref, d_ko_bat, h_ki.size()) &&
+                      cmp_u16(d_vo_ref, d_vo_bat, h_vi.size());
+            for (int b = 0; b < B && ok; ++b) {
+                ok = cmp_u16(d_qst_ref[b], d_qst_bat[b], h_qst[b].size()) &&
+                     cmp_u16(d_kst_ref[b], d_kst_bat[b], h_kst[b].size()) &&
+                     cmp_u16(d_vst_ref[b], d_vst_bat[b], h_vst[b].size());
+            }
+            for (int b = 0; b < B; ++b) {
+                cudaFree(d_qst_ref[b]); cudaFree(d_kst_ref[b]); cudaFree(d_vst_ref[b]);
+                cudaFree(d_qst_bat[b]); cudaFree(d_kst_bat[b]); cudaFree(d_vst_bat[b]);
+            }
+            cudaFree(d_qi); cudaFree(d_ki); cudaFree(d_vi); cudaFree(d_qw); cudaFree(d_kw); cudaFree(d_vw);
+            cudaFree(d_qo_ref); cudaFree(d_ko_ref); cudaFree(d_vo_ref);
+            cudaFree(d_qo_bat); cudaFree(d_ko_bat); cudaFree(d_vo_bat);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL (batched_decode_kernels): gdp_conv1d B=%d mismatch\n", B);
+                return false;
+            }
+        }
+        if (nc_gdp_conv1d_batch_launches() != l0 + 4) {
+            std::fprintf(stderr, "FAIL (batched_decode_kernels): gdp_conv1d launch counter mismatch\n");
+            return false;
+        }
+    }
+
+    // 2. nc_gdp_recurrence_batch vs per-slot nc_gdp_recurrence (T=1..4, both hh_outer modes)
+    {
+        const int H = 4, dk = 128, dv = 64, n_hh = 3;
+        const uint64_t l0 = nc_gdp_recurrence_batch_launches();
+        for (int hh_mode = 0; hh_mode < 2; ++hh_mode) {
+            const bool hh_outer = (hh_mode == 1);
+            for (int B = 1; B <= 4; ++B) {
+                auto h_q = rand_bf16((size_t)B * H * dk);
+                auto h_k = rand_bf16((size_t)B * H * n_hh * dk);
+                auto h_v = rand_bf16((size_t)B * H * n_hh * dv);
+                auto h_d = rand_bf16((size_t)B * H);
+                auto h_b = rand_bf16((size_t)B * H * n_hh);
+                auto h_A = rand_f32((size_t)H, -2.0f, -0.1f);
+                auto h_dt = rand_f32((size_t)H, -0.5f, 0.5f);
+                std::vector<std::vector<float>> h_ssm(B);
+                for (int b = 0; b < B; ++b) h_ssm[b] = rand_f32((size_t)H * dv * dk, -0.5f, 0.5f);
+                __nv_bfloat16 *d_q, *d_k, *d_v, *d_d, *d_b, *d_o_ref, *d_o_bat;
+                float *d_A, *d_dt, *d_ssm_ref[4] = {}, *d_ssm_bat[4] = {};
+                cudaMalloc(&d_q, h_q.size() * 2); cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_k, h_k.size() * 2); cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_v, h_v.size() * 2); cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_d, h_d.size() * 2); cudaMemcpy(d_d, h_d.data(), h_d.size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_b, h_b.size() * 2); cudaMemcpy(d_b, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_A, h_A.size() * 4); cudaMemcpy(d_A, h_A.data(), h_A.size() * 4, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_dt, h_dt.size() * 4); cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * 4, cudaMemcpyHostToDevice);
+                cudaMalloc(&d_o_ref, (size_t)B * H * dv * 2); cudaMalloc(&d_o_bat, (size_t)B * H * dv * 2);
+                for (int b = 0; b < B; ++b) {
+                    cudaMalloc(&d_ssm_ref[b], h_ssm[b].size() * 4); cudaMemcpy(d_ssm_ref[b], h_ssm[b].data(), h_ssm[b].size() * 4, cudaMemcpyHostToDevice);
+                    cudaMalloc(&d_ssm_bat[b], h_ssm[b].size() * 4); cudaMemcpy(d_ssm_bat[b], h_ssm[b].data(), h_ssm[b].size() * 4, cudaMemcpyHostToDevice);
+                    nc_gdp_recurrence(d_q + (size_t)b * H * dk, d_k + (size_t)b * H * n_hh * dk,
+                                      d_v + (size_t)b * H * n_hh * dv, d_d + (size_t)b * H,
+                                      d_b + (size_t)b * H * n_hh, d_A, d_dt, d_ssm_ref[b],
+                                      d_o_ref + (size_t)b * H * dv, 1, H, dk, dv, n_hh, -5.0f, nullptr,
+                                      nullptr, hh_outer, hh_outer);
+                }
+                nc_gdp_recurrence_batch(d_q, d_k, d_v, d_d, d_b, d_A, d_dt, d_ssm_bat, d_o_bat,
+                                        B, H, dk, dv, n_hh, -5.0f, nullptr, hh_outer, hh_outer);
+                cudaDeviceSynchronize();
+                std::vector<uint16_t> ho_ref((size_t)B * H * dv), ho_bat((size_t)B * H * dv);
+                cudaMemcpy(ho_ref.data(), d_o_ref, ho_ref.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(ho_bat.data(), d_o_bat, ho_bat.size() * 2, cudaMemcpyDeviceToHost);
+                bool ok = (ho_ref == ho_bat);
+                for (int b = 0; b < B && ok; ++b) {
+                    std::vector<uint32_t> sr(h_ssm[b].size()), sb(h_ssm[b].size());
+                    cudaMemcpy(sr.data(), d_ssm_ref[b], sr.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(sb.data(), d_ssm_bat[b], sb.size() * 4, cudaMemcpyDeviceToHost);
+                    if (sr != sb) ok = false;
+                }
+                for (int b = 0; b < B; ++b) { cudaFree(d_ssm_ref[b]); cudaFree(d_ssm_bat[b]); }
+                cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_d); cudaFree(d_b);
+                cudaFree(d_A); cudaFree(d_dt); cudaFree(d_o_ref); cudaFree(d_o_bat);
+                if (!ok) {
+                    std::fprintf(stderr, "FAIL (batched_decode_kernels): gdp_recurrence B=%d hh_outer=%d mismatch\n", B, (int)hh_outer);
+                    return false;
+                }
+            }
+        }
+        if (nc_gdp_recurrence_batch_launches() != l0 + 8) {
+            std::fprintf(stderr, "FAIL (batched_decode_kernels): gdp_recurrence launch counter mismatch\n");
+            return false;
+        }
+    }
+
+    // 3. nc_idx_kvarn5_append_batch vs per-slot nc_idx_kvarn5_append (T=1..4, differing per-slot positions including pos=127 seal)
+    {
+        const int max_ctx = 256;
+        const size_t grp_bytes = (size_t)nc_idx_kvarn5_num_groups(max_ctx) * NC_IDX_KVARN5_GROUP_BYTES;
+        const size_t stg_elems = (size_t)NC_IDX_KVARN5_STAGE_GROUPS * NC_IDX_KVARN5_GROUP * 128u;
+        const int slot_pos[4] = {0, 17, 127, 135};
+        const uint64_t l0 = nc_idx_kvarn5_append_batch_launches();
+        for (int B = 1; B <= 4; ++B) {
+            NcIdxKvarn5State st_ref[4], st_bat[4];
+            for (int b = 0; b < B; ++b) {
+                for (NcIdxKvarn5State* st : {&st_ref[b], &st_bat[b]}) {
+                    st->max_ctx = max_ctx;
+                    cudaMalloc(&st->groups, grp_bytes); cudaMemset(st->groups, 0, grp_bytes);
+                    cudaMalloc(&st->stage, stg_elems * 2); cudaMemset(st->stage, 0, stg_elems * 2);
+                    cudaMalloc(&st->meta, NC_IDX_KVARN5_META_INTS * 4);
+                    nc_idx_kvarn5_init_state(*st, nullptr);
+                }
+                if (slot_pos[b] > 0) {
+                    auto h_pf = rand_bf16((size_t)slot_pos[b] * 128);
+                    __nv_bfloat16* d_pf = nullptr;
+                    cudaMalloc(&d_pf, h_pf.size() * 2);
+                    cudaMemcpy(d_pf, h_pf.data(), h_pf.size() * 2, cudaMemcpyHostToDevice);
+                    nc_idx_kvarn5_append(d_pf, st_ref[b], 0, slot_pos[b], nullptr);
+                    nc_idx_kvarn5_append(d_pf, st_bat[b], 0, slot_pos[b], nullptr);
+                    cudaFree(d_pf);
+                }
+            }
+            auto h_step = rand_bf16((size_t)B * 128);
+            __nv_bfloat16* d_step = nullptr;
+            cudaMalloc(&d_step, h_step.size() * 2);
+            cudaMemcpy(d_step, h_step.data(), h_step.size() * 2, cudaMemcpyHostToDevice);
+            for (int b = 0; b < B; ++b) {
+                nc_idx_kvarn5_append(d_step + (size_t)b * 128, st_ref[b], slot_pos[b], 1, nullptr);
+            }
+            nc_idx_kvarn5_append_batch(d_step, st_bat, slot_pos, B, nullptr);
+            cudaDeviceSynchronize();
+            bool ok = true;
+            for (int b = 0; b < B && ok; ++b) {
+                std::vector<uint8_t> gr(grp_bytes), gb(grp_bytes);
+                std::vector<uint16_t> sr(stg_elems), sb(stg_elems);
+                std::vector<int32_t> mr(NC_IDX_KVARN5_META_INTS), mb(NC_IDX_KVARN5_META_INTS);
+                cudaMemcpy(gr.data(), st_ref[b].groups, grp_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(gb.data(), st_bat[b].groups, grp_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(sr.data(), st_ref[b].stage, stg_elems * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(sb.data(), st_bat[b].stage, stg_elems * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(mr.data(), st_ref[b].meta, NC_IDX_KVARN5_META_INTS * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(mb.data(), st_bat[b].meta, NC_IDX_KVARN5_META_INTS * 4, cudaMemcpyDeviceToHost);
+                if (gr != gb || sr != sb || mr != mb) ok = false;
+            }
+            cudaFree(d_step);
+            for (int b = 0; b < B; ++b) {
+                cudaFree(st_ref[b].groups); cudaFree(st_ref[b].stage); cudaFree(st_ref[b].meta);
+                cudaFree(st_bat[b].groups); cudaFree(st_bat[b].stage); cudaFree(st_bat[b].meta);
+            }
+            if (!ok) {
+                std::fprintf(stderr, "FAIL (batched_decode_kernels): idx_kvarn5_append B=%d mismatch\n", B);
+                return false;
+            }
+        }
+        if (nc_idx_kvarn5_append_batch_launches() != l0 + 4) {
+            std::fprintf(stderr, "FAIL (batched_decode_kernels): idx_kvarn5_append launch counter mismatch\n");
+            return false;
+        }
+    }
+
+    // 4. nc_kvarn_append_batch vs per-slot nc_kvarn_append (kvarn65, B=1..4, crossing 128-token group borders and tail ring wrap)
+    {
+        const int max_ctx = 640;
+        const int k_bits = 6, v_bits = 5;
+        const size_t k_row_b  = 2u * (size_t)strata::kernels::kv_kvarn_slice_bytes(k_bits);
+        const size_t v_row_b  = 2u * (size_t)strata::kernels::kv_kvarn_slice_bytes(v_bits);
+        const size_t tm_row_b = 2u * 4u * sizeof(uint16_t);
+        const size_t n_groups = (size_t)strata::kernels::kv_kvarn_num_groups(max_ctx);
+        const size_t gm_bytes = n_groups * 2u * 384u * sizeof(uint16_t);
+        const size_t stg_bytes = 4u * 128u * 256u * sizeof(uint16_t);
+        const int init_pos[4] = {0, 126, 254, 511};
+        const uint64_t l0 = nc_kvarn_append_batch_launches();
+        float *d_k_rot = nullptr, *d_v_rot = nullptr;
+        cudaMalloc(&d_k_rot, (size_t)max_ctx * 256u * sizeof(float));
+        cudaMalloc(&d_v_rot, (size_t)max_ctx * 256u * sizeof(float));
+
+        auto alloc_kvarn = [&](NcKvarnState& st) {
+            st = NcKvarnState{};
+            st.k_bits = k_bits; st.v_bits = v_bits; st.head_dim = 256; st.max_ctx = max_ctx;
+            cudaMalloc(&st.k_codes,  (size_t)max_ctx * k_row_b);  cudaMemset(st.k_codes, 0, (size_t)max_ctx * k_row_b);
+            cudaMalloc(&st.v_codes,  (size_t)max_ctx * v_row_b);  cudaMemset(st.v_codes, 0, (size_t)max_ctx * v_row_b);
+            cudaMalloc(&st.tok_meta, (size_t)max_ctx * tm_row_b); cudaMemset(st.tok_meta, 0, (size_t)max_ctx * tm_row_b);
+            cudaMalloc(&st.grp_meta, gm_bytes);                   cudaMemset(st.grp_meta, 0, gm_bytes);
+            cudaMalloc(&st.k_stage,  stg_bytes);                  cudaMemset(st.k_stage, 0, stg_bytes);
+            cudaMalloc(&st.v_stage,  stg_bytes);                  cudaMemset(st.v_stage, 0, stg_bytes);
+            cudaMalloc(&st.meta,     4u * sizeof(int32_t));
+            cudaMalloc(&st.desc,     sizeof(strata::kernels::KvarnAttnPool));
+            nc_kvarn_init_state(st, nullptr);
+        };
+        auto free_kvarn = [&](NcKvarnState& st) {
+            cudaFree(st.k_codes); cudaFree(st.v_codes); cudaFree(st.tok_meta); cudaFree(st.grp_meta);
+            cudaFree(st.k_stage); cudaFree(st.v_stage); cudaFree(st.meta); cudaFree(st.desc);
+        };
+
+        for (int B = 1; B <= 4; ++B) {
+            NcKvarnState st_ref[4], st_bat[4];
+            int cur_pos[4] = {};
+            for (int b = 0; b < B; ++b) {
+                alloc_kvarn(st_ref[b]);
+                alloc_kvarn(st_bat[b]);
+                cur_pos[b] = init_pos[b];
+                if (cur_pos[b] > 0) {
+                    auto h_k = rand_bf16((size_t)cur_pos[b] * 256u);
+                    auto h_v = rand_bf16((size_t)cur_pos[b] * 256u);
+                    __nv_bfloat16 *d_k = nullptr, *d_v = nullptr;
+                    cudaMalloc(&d_k, h_k.size() * 2); cudaMalloc(&d_v, h_v.size() * 2);
+                    cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+                    nc_kvarn_append(d_k, d_v, st_ref[b], d_k_rot, d_v_rot, 0, cur_pos[b], nullptr);
+                    nc_kvarn_append(d_k, d_v, st_bat[b], d_k_rot, d_v_rot, 0, cur_pos[b], nullptr);
+                    cudaFree(d_k); cudaFree(d_v);
+                }
+            }
+            // Step 3 tokens so chats cross 126->127(seal)->128, 254->255(seal)->256, and 511(seal)->512(ring wrap)->513.
+            for (int step = 0; step < 3; ++step) {
+                auto h_k = rand_bf16((size_t)B * 256u);
+                auto h_v = rand_bf16((size_t)B * 256u);
+                __nv_bfloat16 *d_k = nullptr, *d_v = nullptr;
+                cudaMalloc(&d_k, h_k.size() * 2); cudaMalloc(&d_v, h_v.size() * 2);
+                cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+                for (int b = 0; b < B; ++b) {
+                    nc_kvarn_append(d_k + (size_t)b * 256u, d_v + (size_t)b * 256u,
+                                    st_ref[b], d_k_rot, d_v_rot, cur_pos[b], 1, nullptr);
+                }
+                nc_kvarn_append_batch(d_k, d_v, st_bat, d_k_rot, d_v_rot, cur_pos, B, nullptr);
+                cudaFree(d_k); cudaFree(d_v);
+                for (int b = 0; b < B; ++b) cur_pos[b]++;
+            }
+            cudaDeviceSynchronize();
+            bool ok = true;
+            for (int b = 0; b < B && ok; ++b) {
+                std::vector<uint8_t> kcr((size_t)max_ctx * k_row_b), kcb((size_t)max_ctx * k_row_b);
+                std::vector<uint8_t> vcr((size_t)max_ctx * v_row_b), vcb((size_t)max_ctx * v_row_b);
+                std::vector<uint8_t> tmr((size_t)max_ctx * tm_row_b), tmb((size_t)max_ctx * tm_row_b);
+                std::vector<uint8_t> gmr(gm_bytes), gmb(gm_bytes);
+                std::vector<uint8_t> ksr(stg_bytes), ksb(stg_bytes);
+                std::vector<uint8_t> vsr(stg_bytes), vsb(stg_bytes);
+                std::vector<int32_t> mr(4), mb(4);
+                cudaMemcpy(kcr.data(), st_ref[b].k_codes,  kcr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(kcb.data(), st_bat[b].k_codes,  kcb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vcr.data(), st_ref[b].v_codes,  vcr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vcb.data(), st_bat[b].v_codes,  vcb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(tmr.data(), st_ref[b].tok_meta, tmr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(tmb.data(), st_bat[b].tok_meta, tmb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(gmr.data(), st_ref[b].grp_meta, gmr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(gmb.data(), st_bat[b].grp_meta, gmb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ksr.data(), st_ref[b].k_stage,  ksr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ksb.data(), st_bat[b].k_stage,  ksb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vsr.data(), st_ref[b].v_stage,  vsr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vsb.data(), st_bat[b].v_stage,  vsb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(mr.data(),  st_ref[b].meta,     16,         cudaMemcpyDeviceToHost);
+                cudaMemcpy(mb.data(),  st_bat[b].meta,     16,         cudaMemcpyDeviceToHost);
+                if (kcr != kcb || vcr != vcb || tmr != tmb || gmr != gmb || ksr != ksb || vsr != vsb || mr != mb) {
+                    ok = false;
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                free_kvarn(st_ref[b]);
+                free_kvarn(st_bat[b]);
+            }
+            if (!ok) {
+                cudaFree(d_k_rot); cudaFree(d_v_rot);
+                std::fprintf(stderr, "FAIL (batched_decode_kernels): kvarn65_append B=%d mismatch\n", B);
+                return false;
+            }
+        }
+        if (nc_kvarn_append_batch_launches() != l0 + 12) {
+            cudaFree(d_k_rot); cudaFree(d_v_rot);
+            std::fprintf(stderr, "FAIL (batched_decode_kernels): kvarn65_append launch counter mismatch\n");
+            return false;
+        }
+        // All 4 chats sealing at once (positions 127, 255, 383, 511): no batched launch may happen.
+        {
+            const int seal_pos[4] = {127, 255, 383, 511};
+            NcKvarnState st_ref[4], st_bat[4];
+            for (int b = 0; b < 4; ++b) {
+                alloc_kvarn(st_ref[b]);
+                alloc_kvarn(st_bat[b]);
+                auto h_k = rand_bf16((size_t)seal_pos[b] * 256u);
+                auto h_v = rand_bf16((size_t)seal_pos[b] * 256u);
+                __nv_bfloat16 *d_k = nullptr, *d_v = nullptr;
+                cudaMalloc(&d_k, h_k.size() * 2); cudaMalloc(&d_v, h_v.size() * 2);
+                cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+                nc_kvarn_append(d_k, d_v, st_ref[b], d_k_rot, d_v_rot, 0, seal_pos[b], nullptr);
+                nc_kvarn_append(d_k, d_v, st_bat[b], d_k_rot, d_v_rot, 0, seal_pos[b], nullptr);
+                cudaFree(d_k); cudaFree(d_v);
+            }
+            const uint64_t l_seal = nc_kvarn_append_batch_launches();
+            auto h_k = rand_bf16(4u * 256u);
+            auto h_v = rand_bf16(4u * 256u);
+            __nv_bfloat16 *d_k = nullptr, *d_v = nullptr;
+            cudaMalloc(&d_k, h_k.size() * 2); cudaMalloc(&d_v, h_v.size() * 2);
+            cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+            for (int b = 0; b < 4; ++b) {
+                nc_kvarn_append(d_k + (size_t)b * 256u, d_v + (size_t)b * 256u,
+                                st_ref[b], d_k_rot, d_v_rot, seal_pos[b], 1, nullptr);
+            }
+            nc_kvarn_append_batch(d_k, d_v, st_bat, d_k_rot, d_v_rot, seal_pos, 4, nullptr);
+            cudaFree(d_k); cudaFree(d_v);
+            cudaDeviceSynchronize();
+            bool ok = (nc_kvarn_append_batch_launches() == l_seal);
+            for (int b = 0; b < 4 && ok; ++b) {
+                std::vector<uint8_t> kcr((size_t)max_ctx * k_row_b), kcb((size_t)max_ctx * k_row_b);
+                std::vector<uint8_t> vcr((size_t)max_ctx * v_row_b), vcb((size_t)max_ctx * v_row_b);
+                std::vector<uint8_t> tmr((size_t)max_ctx * tm_row_b), tmb((size_t)max_ctx * tm_row_b);
+                std::vector<uint8_t> gmr(gm_bytes), gmb(gm_bytes);
+                std::vector<uint8_t> ksr(stg_bytes), ksb(stg_bytes);
+                std::vector<uint8_t> vsr(stg_bytes), vsb(stg_bytes);
+                std::vector<int32_t> mr(4), mb(4);
+                cudaMemcpy(kcr.data(), st_ref[b].k_codes,  kcr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(kcb.data(), st_bat[b].k_codes,  kcb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vcr.data(), st_ref[b].v_codes,  vcr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vcb.data(), st_bat[b].v_codes,  vcb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(tmr.data(), st_ref[b].tok_meta, tmr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(tmb.data(), st_bat[b].tok_meta, tmb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(gmr.data(), st_ref[b].grp_meta, gmr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(gmb.data(), st_bat[b].grp_meta, gmb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ksr.data(), st_ref[b].k_stage,  ksr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ksb.data(), st_bat[b].k_stage,  ksb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vsr.data(), st_ref[b].v_stage,  vsr.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(vsb.data(), st_bat[b].v_stage,  vsb.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(mr.data(),  st_ref[b].meta,     16,         cudaMemcpyDeviceToHost);
+                cudaMemcpy(mb.data(),  st_bat[b].meta,     16,         cudaMemcpyDeviceToHost);
+                if (kcr != kcb || vcr != vcb || tmr != tmb || gmr != gmb || ksr != ksb || vsr != vsb || mr != mb) {
+                    ok = false;
+                }
+            }
+            for (int b = 0; b < 4; ++b) {
+                free_kvarn(st_ref[b]);
+                free_kvarn(st_bat[b]);
+            }
+            if (!ok) {
+                cudaFree(d_k_rot); cudaFree(d_v_rot);
+                std::fprintf(stderr, "FAIL (batched_decode_kernels): kvarn65 all-sealing mismatch or batched launch\n");
+                return false;
+            }
+        }
+        cudaFree(d_k_rot); cudaFree(d_v_rot);
+    }
+
+    std::printf("[nc_batch_test] PASS batched_decode_kernels (conv1d=%llu, recurrence=%llu, idx_kvarn5=%llu, kvarn=%llu)\n",
+                (unsigned long long)nc_gdp_conv1d_batch_launches(),
+                (unsigned long long)nc_gdp_recurrence_batch_launches(),
+                (unsigned long long)nc_idx_kvarn5_append_batch_launches(),
+                (unsigned long long)nc_kvarn_append_batch_launches());
+    return true;
+}
+
+inline bool test_r4_h4_sibling_multi_m24(const std::string& tmp_r4_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP r4_h4_sibling_multi_m24: no GPU available\n");
+        return true;
+    }
+    cudaSetDevice(gids[0]);
+
+    // Part 1: direct kernel bit-identity (nc_kquant_linear_multi_m24 vs separate nc_kquant_linear).
+    {
+        const int K = 512;
+        struct Case { int N0; int N1; NcQuantType q0; NcQuantType q1; };
+        // On sm_75..79 a launch with 3072 rows or more takes 4 rows per warp (R=4), all others 2.
+        const Case cases[4] = {
+            {256, 128, NcQuantType::Q4_K, NcQuantType::Q6_K},   // R=2, mixed
+            {1027, 515, NcQuantType::Q6_K, NcQuantType::Q4_K},  // R=2, last blocks not full
+            {2560, 512, NcQuantType::Q4_K, NcQuantType::Q4_K},  // R=4
+            {3001, 131, NcQuantType::Q4_K, NcQuantType::Q6_K},  // R=4, mixed, last blocks not full
+        };
+        uint64_t rng = 0x51B116001234ABCDULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            return (uint32_t)(rng >> 32);
+        };
+        auto fill_kq = [&](NcQuantType qt, int N) -> std::vector<uint8_t> {
+            const size_t rb = nc_qtype_row_bytes(qt, K);
+            const int nb = K / 256;
+            std::vector<uint8_t> buf((size_t)N * rb, 0);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t* blk = buf.data() + (size_t)r * rb + (size_t)b * ((qt == NcQuantType::Q4_K) ? 144u : 210u);
+                    if (qt == NcQuantType::Q4_K) {
+                        __half dh = __float2half(0.015f + 0.005f * (float)((r + b) & 3));
+                        __half mh = __float2half(0.006f + 0.002f * (float)(r & 3));
+                        std::memcpy(blk, &dh, 2);
+                        std::memcpy(blk + 2, &mh, 2);
+                        for (int j = 4; j < 144; ++j) blk[j] = (uint8_t)(next_u32() & 0xFFu);
+                    } else {
+                        for (int j = 0; j < 208; ++j) blk[j] = (uint8_t)(next_u32() & 0xFFu);
+                        __half dh = __float2half(0.012f + 0.004f * (float)((r + b) & 3));
+                        std::memcpy(blk + 208, &dh, 2);
+                    }
+                }
+            }
+            return buf;
+        };
+
+        for (const auto& c : cases) {
+            auto h_w0 = fill_kq(c.q0, c.N0);
+            auto h_w1 = fill_kq(c.q1, c.N1);
+            uint8_t *d_w0 = nullptr, *d_w1 = nullptr, *d_q8 = nullptr;
+            __nv_bfloat16 *d_x = nullptr, *d_y0_r = nullptr, *d_y1_r = nullptr, *d_y0_f = nullptr, *d_y1_f = nullptr;
+            cudaMalloc(&d_w0, h_w0.size());
+            cudaMalloc(&d_w1, h_w1.size());
+            cudaMalloc(&d_x, (size_t)4 * K * sizeof(__nv_bfloat16));
+            cudaMalloc(&d_q8, (size_t)4 * nc_act_img_col_bytes(K));
+            cudaMalloc(&d_y0_r, (size_t)4 * c.N0 * sizeof(__nv_bfloat16));
+            cudaMalloc(&d_y1_r, (size_t)4 * c.N1 * sizeof(__nv_bfloat16));
+            cudaMalloc(&d_y0_f, (size_t)4 * c.N0 * sizeof(__nv_bfloat16));
+            cudaMalloc(&d_y1_f, (size_t)4 * c.N1 * sizeof(__nv_bfloat16));
+            cudaMemcpy(d_w0, h_w0.data(), h_w0.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w1, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice);
+
+            std::vector<__nv_bfloat16> h_x((size_t)4 * K);
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                float v = ((float)(next_u32() & 0xFFFFu) / 32768.0f - 1.0f) * 1.5f;
+                h_x[i] = __float2bfloat16(v);
+            }
+            cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+            NcLinearWeight W0{}, W1{};
+            W0.raw = d_w0; W0.qtype = c.q0; W0.N = c.N0; W0.K = K;
+            W1.raw = d_w1; W1.qtype = c.q1; W1.N = c.N1; W1.K = K;
+
+            bool ok = true;
+            for (int M : {2, 3, 4}) {
+                nc_quant_bf16_to_act_img(d_x, d_q8, M, K, 0);
+                nc_kquant_linear(nullptr, d_x, d_q8, W0, d_y0_r, M, nullptr, nullptr, 0, 0);
+                nc_kquant_linear(nullptr, d_x, d_q8, W1, d_y1_r, M, nullptr, nullptr, 0, 0);
+
+                const uint8_t* w_ptrs[2] = {d_w0, d_w1};
+                const NcQuantType qts[2] = {c.q0, c.q1};
+                __nv_bfloat16* outs[2] = {d_y0_f, d_y1_f};
+                const int Ns[2] = {c.N0, c.N1};
+                const bool launched = nc_kquant_linear_multi_m24(2, qts, w_ptrs, outs, Ns, d_q8, M, K, 0);
+                cudaDeviceSynchronize();
+                if (!launched) {
+                    std::fprintf(stderr, "FAIL (r4_h4 kernel): multi_m24 returned false (M=%d N0=%d N1=%d)\n", M, c.N0, c.N1);
+                    ok = false;
+                    break;
+                }
+                std::vector<uint16_t> y0r((size_t)M * c.N0), y0f((size_t)M * c.N0);
+                std::vector<uint16_t> y1r((size_t)M * c.N1), y1f((size_t)M * c.N1);
+                cudaMemcpy(y0r.data(), d_y0_r, y0r.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(y0f.data(), d_y0_f, y0f.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(y1r.data(), d_y1_r, y1r.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(y1f.data(), d_y1_f, y1f.size() * 2, cudaMemcpyDeviceToHost);
+                if (y0r != y0f || y1r != y1f) {
+                    std::fprintf(stderr, "FAIL (r4_h4 kernel): bit mismatch M=%d N0=%d N1=%d\n", M, c.N0, c.N1);
+                    ok = false;
+                    break;
+                }
+            }
+            cudaFree(d_w0); cudaFree(d_w1); cudaFree(d_x); cudaFree(d_q8);
+            cudaFree(d_y0_r); cudaFree(d_y1_r); cudaFree(d_y0_f); cudaFree(d_y1_f);
+            if (!ok) return false;
+        }
+    }
+
+    // Part 2: end-to-end quantized mini model (fused siblings vs unfused siblings).
+    if (!duo_test_detail::create_mini_duo_model(tmp_r4_dir, /*f32_router_test=*/true, /*q4k_tq2t_geom=*/true)) {
+        std::fprintf(stderr, "FAIL (r4_h4): could not create quantized mini model\n");
+        return false;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = tmp_r4_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 8;
+    opts.max_chunk = 64;
+    opts.pipeline = true;
+    opts.quiet = true;
+
+    NcEngine eng_fused, eng_unfused;
+    std::string err;
+    if (!eng_fused.load(opts, err) || !eng_unfused.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (r4_h4): load: %s\n", err.c_str());
+        return false;
+    }
+    if (!eng_fused.debug_quantize_q4k_tq2t(false, /*disable_multi_m24=*/false, err) ||
+        !eng_unfused.debug_quantize_q4k_tq2t(false, /*disable_multi_m24=*/true, err)) {
+        std::fprintf(stderr, "FAIL (r4_h4): quantize: %s\n", err.c_str());
+        return false;
+    }
+    const uint64_t n0 = nc_kquant_multi_m24_launches();
+    if (!r4_test_detail::run_batch_and_pipe_parity(eng_fused, eng_unfused, "r4_h4_siblings", true)) {
+        return false;
+    }
+    const uint64_t n1 = nc_kquant_multi_m24_launches();
+    {
+        std::vector<NcBatchItem> items(2);
+        const int toks[2] = {5, 9};
+        for (int s = 0; s < 2; ++s) {
+            eng_unfused.reset_slot(s);
+            items[(size_t)s].slot = s;
+            items[(size_t)s].token_ids = &toks[s];
+            items[(size_t)s].count = 1;
+        }
+        if (!eng_unfused.forward_batch(items, err)) {
+            std::fprintf(stderr, "FAIL (r4_h4): batch with it off: %s\n", err.c_str());
+            return false;
+        }
+    }
+#if !defined(STRATA_USE_HIP)
+    if (n1 == n0 || nc_kquant_multi_m24_launches() != n1) {
+        std::fprintf(stderr, "FAIL (r4_h4): shared launches %llu with it on, %llu with it off\n",
+                     (unsigned long long)(n1 - n0), (unsigned long long)(nc_kquant_multi_m24_launches() - n1));
+        return false;
+    }
+#endif
+    std::printf("[nc_batch_test] PASS r4_h4_sibling_multi_m24 (kernel R=2/R=4 + batch/pipeline parity)\n");
+    return true;
+}
+
+
+// ---- Async checkpoint ring & mixed prefill+decode batch tests ----
+
+inline bool test_async_ckpt_duo_helper_and_steps(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP async_ckpt_duo_helper_and_steps: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] async checkpoint while gdp_on_helper + 12 duo steps + restore...\n");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) { std::fprintf(stderr, "FAIL (async_duo): ref load: %s\n", err.c_str()); return false; }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) { std::fprintf(stderr, "FAIL (async_duo): duo load: %s\n", err.c_str()); return false; }
+    }
+
+    const int V = eng_duo.config().vocab_size;
+    std::vector<int> prefix;
+    for (int t = 1; t <= 10; ++t) prefix.push_back(1 + (t * 7) % (V - 1));
+
+    // Advance 10 tokens one by one so steps 1..9 run in duo mode (gdp_on_helper == true).
+    for (int tok : prefix) {
+        if (!eng_ref.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err) ||
+            !eng_duo.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (async_duo prefix): %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != 9 || !eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (async_duo pre-save): duo_steps=%llu helper=%d\n",
+                     (unsigned long long)eng_duo.stats().duo_steps,
+                     eng_duo.debug_duo_slot_gdp_on_helper(0) ? 1 : 0);
+        return false;
+    }
+
+    if (!eng_duo.debug_ckpt_ring_ready()) { std::fprintf(stderr, "FAIL (async_duo): no background copy\n"); return false; }
+    // Save checkpoint while GDP state lives on the partner card; must NOT move it home.
+    if (!eng_duo.save_prefix_checkpoint_slot(0)) {
+        std::fprintf(stderr, "FAIL (async_duo): save_prefix_checkpoint_slot failed\n");
+        return false;
+    }
+    if (!eng_duo.debug_duo_slot_gdp_on_helper(0)) {
+        std::fprintf(stderr, "FAIL (async_duo): save_prefix_checkpoint_slot cleared gdp_on_helper\n");
+        return false;
+    }
+
+    // Run 12 more duo steps on slot 0 so helper GDP state is heavily overwritten.
+    for (int t = 11; t <= 22; ++t) {
+        int tok = 1 + (t * 11 + 3) % (V - 1);
+        if (!eng_duo.forward_tokens_slot(0, &tok, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (async_duo post-save step %d): %s\n", t, err.c_str());
+            return false;
+        }
+    }
+    if (eng_duo.stats().duo_steps != 21) {
+        std::fprintf(stderr, "FAIL (async_duo post-save): duo_steps=%llu (expected 21)\n",
+                     (unsigned long long)eng_duo.stats().duo_steps);
+        return false;
+    }
+
+    // Fresh reference logits after the 10-token prefix on a probe token.
+    const int probe = 1 + 41 % (V - 1);
+    std::vector<float> l_ref;
+    int g_ref = -1;
+    if (!eng_ref.forward_tokens_slot(0, &probe, 1, true, &l_ref, &g_ref, err)) {
+        std::fprintf(stderr, "FAIL (async_duo ref probe): %s\n", err.c_str());
+        return false;
+    }
+
+    // Restore via reuse_prefix_slot and verify exact parity with fresh read.
+    std::vector<int> query = prefix;
+    query.push_back(probe);
+    const int reused = eng_duo.reuse_prefix_slot(0, query.data(), (int)query.size(), err);
+    if (reused != (int)prefix.size()) {
+        std::fprintf(stderr, "FAIL (async_duo reuse): reused=%d expected=%zu err=%s\n",
+                     reused, prefix.size(), err.c_str());
+        return false;
+    }
+    std::vector<float> l_reuse;
+    int g_reuse = -1;
+    if (!eng_duo.forward_tokens_slot(0, &probe, 1, true, &l_reuse, &g_reuse, err)) {
+        std::fprintf(stderr, "FAIL (async_duo reuse probe): %s\n", err.c_str());
+        return false;
+    }
+    if (g_reuse != g_ref || !duo_test_detail::logits_bit_equal(l_reuse, l_ref, "async_duo_reuse", 0)) {
+        std::fprintf(stderr, "FAIL (async_duo reuse parity): g_reuse=%d g_ref=%d\n", g_reuse, g_ref);
+        return false;
+    }
+
+    // Also test rewind_slot back to pos 10 and verify parity again.
+    if (!eng_duo.rewind_slot(0, (int)prefix.size(), err)) {
+        std::fprintf(stderr, "FAIL (async_duo rewind): %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> l_rew;
+    int g_rew = -1;
+    if (!eng_duo.forward_tokens_slot(0, &probe, 1, true, &l_rew, &g_rew, err)) {
+        std::fprintf(stderr, "FAIL (async_duo rewind probe): %s\n", err.c_str());
+        return false;
+    }
+    if (g_rew != g_ref || !duo_test_detail::logits_bit_equal(l_rew, l_ref, "async_duo_rewind", 0)) {
+        std::fprintf(stderr, "FAIL (async_duo rewind parity): g_rew=%d g_ref=%d\n", g_rew, g_ref);
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS async_ckpt_duo_helper_and_steps\n");
+    return true;
+}
+
+inline bool test_async_ckpt_ring_wrap_drop_export(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP async_ckpt_ring_wrap_drop_export: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] async checkpoint ring wrap, immediate drop, and immediate export...\n");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 128;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_duo;
+    std::string err;
+    {
+        duo_test_detail::ScopedDuoEnv env0("0");
+        if (!eng_ref.load(opts, err)) { std::fprintf(stderr, "FAIL (async_ring): ref load: %s\n", err.c_str()); return false; }
+    }
+    {
+        duo_test_detail::ScopedDuoEnv env1("1");
+        if (!eng_duo.load(opts, err)) { std::fprintf(stderr, "FAIL (async_ring): duo load: %s\n", err.c_str()); return false; }
+    }
+
+    const int V = eng_duo.config().vocab_size;
+    std::vector<int> toks;
+    for (int t = 1; t <= 20; ++t) toks.push_back(1 + (t * 9 + 2) % (V - 1));
+
+    if (!eng_duo.debug_ckpt_ring_ready()) { std::fprintf(stderr, "FAIL (async_ring): no background copy\n"); return false; }
+    // Reference: same tokens without duo mode and without the background copy.
+    eng_ref.debug_drop_ckpt_ring();
+    if (eng_ref.debug_ckpt_ring_ready()) { std::fprintf(stderr, "FAIL (async_ring): reference still copies in the background\n"); return false; }
+    std::vector<NcExportedCheckpoint> ref_ckpts;
+    for (int i = 0; i < 18; ++i) {
+        const int pos = i + 1;
+        if (!eng_ref.forward_tokens_slot(1, &toks[(size_t)i], 1, false, nullptr, nullptr, err) ||
+            (pos >= 6 && (pos % 2) == 0 &&
+             (!eng_ref.save_prefix_checkpoint_slot(1) || !eng_ref.export_slot_checkpoints(1, ref_ckpts, err)))) {
+            std::fprintf(stderr, "FAIL (async_ring ref save pos=%d): %s\n", pos, err.c_str());
+            return false;
+        }
+    }
+    // Save 7 checkpoints (> ring size 4) at positions 6, 8, 10, 12, 14, 16, 18.
+    for (int i = 0; i < 18; ++i) {
+        if (!eng_duo.forward_tokens_slot(0, &toks[(size_t)i], 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (async_ring step %d): %s\n", i, err.c_str());
+            return false;
+        }
+        if (i < 14) {
+            if (!eng_ref.forward_tokens_slot(0, &toks[(size_t)i], 1, false, nullptr, nullptr, err)) {
+                std::fprintf(stderr, "FAIL (async_ring ref step %d): %s\n", i, err.c_str());
+                return false;
+            }
+        }
+        const int pos = i + 1;
+        if (pos >= 6 && (pos % 2) == 0) {
+            if (!eng_duo.save_prefix_checkpoint_slot(0)) {
+                std::fprintf(stderr, "FAIL (async_ring save pos=%d)\n", pos);
+                return false;
+            }
+            // Another chat takes over duo mode while the copy is still running.
+            if (pos == 10) for (int k = 0; k < 3; ++k) {
+                if (!eng_duo.forward_tokens_slot(1, &toks[(size_t)k], 1, false, nullptr, nullptr, err)) {
+                    std::fprintf(stderr, "FAIL (async_ring other chat): %s\n", err.c_str());
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Export immediately after the last save (must resolve pending ring entries).
+    NcKvTailData tail;
+    std::vector<NcExportedCheckpoint> ckpts;
+    // Checkpoints before the tail: exporting the tail waits for both cards.
+    if (!eng_duo.export_slot_checkpoints(0, ckpts, err) || ckpts.empty() ||
+        !eng_duo.export_slot_tail(0, 0, 0, tail, err)) {
+        std::fprintf(stderr, "FAIL (async_ring export): %s\n", err.c_str());
+        return false;
+    }
+    size_t same = 0;
+    for (const auto& ec : ckpts) for (const auto& rc : ref_ckpts) {
+        if (rc.pos != ec.pos || !rc.data || !ec.data) continue;
+        bool eq = rc.data->saved_last_h == ec.data->saved_last_h && rc.data->gdp.size() == ec.data->gdp.size();
+        for (size_t l = 0; eq && l < ec.data->gdp.size(); ++l) {
+            const auto& x = ec.data->gdp[l]; const auto& y = rc.data->gdp[l];
+            eq = !x.ssm.empty() && x.q_conv == y.q_conv && x.k_conv == y.k_conv && x.v_conv == y.v_conv && x.ssm == y.ssm;
+        }
+        if (!eq) { std::fprintf(stderr, "FAIL (async_ring): saved state at pos=%d differs\n", ec.pos); return false; }
+        ++same;
+    }
+    if (same != 7) { std::fprintf(stderr, "FAIL (async_ring): %zu of 7 save points compared\n", same); return false; }
+    const NcExportedCheckpoint* ckpt14 = nullptr;
+    for (const auto& ec : ckpts) {
+        if (!ec.data || ec.data->byte_size() == 0 || ec.data->saved_last_h.empty()) {
+            std::fprintf(stderr, "FAIL (async_ring export): unresolved checkpoint at pos=%d\n", ec.pos);
+            return false;
+        }
+        if (ec.pos == 14) ckpt14 = &ec;
+    }
+    if (!ckpt14) {
+        std::fprintf(stderr, "FAIL (async_ring export): checkpoint at pos=14 missing\n");
+        return false;
+    }
+
+    // Save two more and go back to 14 (the next write drops them) while copies may still be in flight.
+    for (int i = 18; i < 20; ++i) {
+        if (!eng_duo.forward_tokens_slot(0, &toks[(size_t)i], 1, false, nullptr, nullptr, err) ||
+            !eng_duo.save_prefix_checkpoint_slot(0)) {
+            std::fprintf(stderr, "FAIL (async_ring pre-drop step %d): %s\n", i, err.c_str());
+            return false;
+        }
+    }
+    if (!eng_duo.rewind_slot(0, 14, err)) {
+        std::fprintf(stderr, "FAIL (async_ring rewind drop): %s\n", err.c_str());
+        return false;
+    }
+    // Overwrite ring again right after dropping in-flight checkpoints.
+    for (int k = 0; k < 5; ++k) {
+        int t = 1 + (30 + k * 5) % (V - 1);
+        if (!eng_duo.forward_tokens_slot(0, &t, 1, false, nullptr, nullptr, err) ||
+            !eng_duo.save_prefix_checkpoint_slot(0)) {
+            std::fprintf(stderr, "FAIL (async_ring post-drop save %d): %s\n", k, err.c_str());
+            return false;
+        }
+    }
+
+    // Import exported pos=14 checkpoint into slot 1 and verify bit-exact logits against eng_ref.
+    NcSlotRestorePlan plan;
+    plan.target_pos = ckpt14->pos;
+    plan.target_mtp_pos = ckpt14->mtp_pos;
+    plan.has_mtp = false;
+    plan.target_ckpt = ckpt14->data;
+    plan.tail = std::make_shared<NcKvTailData>(tail);
+    if (!eng_duo.import_slot_state(1, plan, err)) {
+        std::fprintf(stderr, "FAIL (async_ring import): %s\n", err.c_str());
+        return false;
+    }
+    const int probe = 1 + 29 % (V - 1);
+    std::vector<float> l_ref, l_imp;
+    if (!eng_ref.forward_tokens_slot(0, &probe, 1, true, &l_ref, nullptr, err) ||
+        !eng_duo.forward_tokens_slot(1, &probe, 1, true, &l_imp, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (async_ring probe): %s\n", err.c_str());
+        return false;
+    }
+    if (!duo_test_detail::logits_bit_equal(l_imp, l_ref, "async_ring_import14", 0)) return false;
+
+    std::printf("[nc_batch_test] PASS async_ckpt_ring_wrap_drop_export\n");
+    return true;
+}
+
+inline bool test_mixed_batch_prefill_decode_parity(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP mixed_batch_prefill_decode_parity: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] mixed batch prefill+decode parity (counts 140, 1, 20, 1, kv_resident=32)...\n");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 256;
+    opts.max_slots = 5;
+    opts.max_chunk = 256;
+    opts.kv_resident = 32;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_mix;
+    std::string err;
+    bool ok_load = false;
+    { duo_test_detail::ScopedDuoEnv env0("0"); ok_load = eng_ref.load(opts, err); }
+    { duo_test_detail::ScopedDuoEnv env1("1"); ok_load = ok_load && eng_mix.load(opts, err); }
+    if (!ok_load) {
+        std::fprintf(stderr, "FAIL (mixed_batch load): %s\n", err.c_str());
+        return false;
+    }
+
+    const int V = eng_ref.config().vocab_size;
+    const int init_lens[4] = {12, 45, 5, 70};
+    const int step_lens[4] = {140, 1, 20, 1};
+    std::vector<int> step_toks[4];
+    for (int s = 0; s < 4; ++s) {
+        std::vector<int> init_t((size_t)init_lens[s]);
+        for (int i = 0; i < init_lens[s]; ++i) init_t[(size_t)i] = 1 + ((s + 1) * 13 + i * 7) % (V - 1);
+        if (!eng_ref.forward_tokens_slot(s, init_t.data(), init_lens[s], false, nullptr, nullptr, err) ||
+            !eng_mix.forward_tokens_slot(s, init_t.data(), init_lens[s], false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (mixed_batch init slot %d): %s\n", s, err.c_str());
+            return false;
+        }
+        step_toks[s].resize((size_t)step_lens[s]);
+        for (int i = 0; i < step_lens[s]; ++i) step_toks[s][(size_t)i] = 1 + ((s + 2) * 17 + i * 5) % (V - 1);
+    }
+
+    // Two single tokens on slot 3: its recurrent state is on the partner card when the mixed pass starts.
+    for (int tok : {3, 5}) {
+        if (!eng_ref.forward_tokens_slot(3, &tok, 1, false, nullptr, nullptr, err) ||
+            !eng_mix.forward_tokens_slot(3, &tok, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (mixed_batch single tokens): %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (!eng_mix.debug_duo_slot_gdp_on_helper(3)) {
+        std::fprintf(stderr, "FAIL (mixed_batch): duo mode not active on slot 3\n");
+        return false;
+    }
+
+    // Reference: one chat at a time. Passes of up to 8 rows round differently from longer ones, so each chat
+    // runs beside a throwaway chat that fills the pass to the same 162 rows.
+    std::vector<float> ref_logits[4];
+    int ref_greedy[4] = {-1, -1, -1, -1};
+    std::vector<int> filler(162);
+    for (int s = 0; s < 4; ++s) {
+        for (int i = 0; i < 162; ++i) filler[(size_t)i] = 1 + (i * (3 + s) + s) % (V - 1);
+        eng_ref.reset_slot(4);
+        std::vector<NcBatchItem> two(2);
+        two[0].slot = s;
+        two[0].token_ids = step_toks[s].data();
+        two[0].count = step_lens[s];
+        two[0].need_full_logits = true;
+        two[0].out_last_logits = &ref_logits[s];
+        two[0].out_greedy_id = &ref_greedy[s];
+        two[1].slot = 4;
+        two[1].token_ids = filler.data();
+        two[1].count = 162 - step_lens[s];
+        if (!eng_ref.forward_batch(two, err)) {
+            std::fprintf(stderr, "FAIL (mixed_batch ref slot %d): %s\n", s, err.c_str());
+            return false;
+        }
+    }
+
+    // Mixed batch: all 4 slots in ONE forward_batch (T_total = 162).
+    std::vector<float> mix_logits[4];
+    int mix_greedy[4] = {-1, -1, -1, -1};
+    std::vector<NcBatchItem> items(4);
+    for (int s = 0; s < 4; ++s) {
+        items[(size_t)s].slot = s;
+        items[(size_t)s].token_ids = step_toks[s].data();
+        items[(size_t)s].count = step_lens[s];
+        items[(size_t)s].need_full_logits = true;
+        items[(size_t)s].out_last_logits = &mix_logits[s];
+        items[(size_t)s].out_greedy_id = &mix_greedy[s];
+    }
+    if (!eng_mix.forward_batch(items, err)) {
+        std::fprintf(stderr, "FAIL (mixed_batch forward_batch): %s\n", err.c_str());
+        return false;
+    }
+
+    for (int s = 0; s < 4; ++s) {
+        if (mix_greedy[s] != ref_greedy[s] ||
+            !duo_test_detail::logits_bit_equal(mix_logits[s], ref_logits[s], "mixed_batch", s)) {
+            std::fprintf(stderr, "FAIL (mixed_batch slot %d count=%d): greedy=%d ref=%d\n",
+                         s, step_lens[s], mix_greedy[s], ref_greedy[s]);
+            return false;
+        }
+    }
+
+    // Also exercise out_sampled_id in a mixed batch (greedy + Gumbel-max + top-p/top-k).
+    std::vector<int> t2[4];
+    for (int s = 0; s < 4; ++s) for (int i = 0; i < 9 + 2 * s; ++i) t2[s].push_back(2 + (i * 3 + s) % (V - 2));
+    int sampled[4] = {-1, -1, -1, -1};
+    std::vector<NcBatchItem> items2(4);
+    for (int s = 0; s < 4; ++s) {
+        items2[(size_t)s].slot = s;
+        items2[(size_t)s].token_ids = t2[s].data();
+        items2[(size_t)s].count = (int)t2[s].size();
+        items2[(size_t)s].out_sampled_id = &sampled[s];
+        if (s == 0) {
+            items2[(size_t)s].sample_temp = 0.0f;
+        } else if (s == 2) {
+            items2[(size_t)s].sample_temp = 0.8f;
+            items2[(size_t)s].sample_top_p = 1.0f;
+            items2[(size_t)s].sample_min_p = 0.05f;
+            items2[(size_t)s].sample_top_k = 0;
+            items2[(size_t)s].sample_rng_seed = 9999ull;
+        } else {
+            items2[(size_t)s].sample_temp = 0.8f;
+            items2[(size_t)s].sample_top_p = 0.9f;
+            items2[(size_t)s].sample_min_p = 0.05f;
+            items2[(size_t)s].sample_top_k = 16;
+            items2[(size_t)s].sample_rng_seed = 12345ull + (uint64_t)s;
+        }
+    }
+    if (!eng_mix.forward_batch(items2, err)) {
+        std::fprintf(stderr, "FAIL (mixed_batch out_sampled_id): %s\n", err.c_str());
+        return false;
+    }
+    for (int s = 0; s < 4; ++s) {
+        int want_id = -1;
+        const auto& it = items2[(size_t)s];
+        if (!eng_ref.forward_and_sample_slot(s, it.token_ids, it.count, it.sample_temp, it.sample_top_p,
+                                             it.sample_min_p, it.sample_top_k, it.sample_rng_seed, &want_id, err)) {
+            std::fprintf(stderr, "FAIL (mixed_batch ref sample slot %d): %s\n", s, err.c_str());
+            return false;
+        }
+        if (sampled[s] != want_id) {
+            std::fprintf(stderr, "FAIL (mixed_batch out_sampled_id slot %d): id=%d ref=%d\n", s, sampled[s], want_id);
+            return false;
+        }
+    }
+
+    std::printf("[nc_batch_test] PASS mixed_batch_prefill_decode_parity\n");
+    return true;
+}
+
+
+inline bool test_mixed_text_picture_batch_parity(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP mixed_text_picture_batch_parity: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] mixed text+picture+text in one NcBatchItem + writer parity...\n");
+
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 2;
+    opts.max_ctx = 256;
+    opts.max_slots = 4;
+    opts.max_chunk = 256;
+    opts.quiet = true;
+
+    NcEngine eng_ref, eng_mix;
+    std::string err;
+    if (!eng_ref.load(opts, err) || !eng_mix.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic load): %s\n", err.c_str());
+        return false;
+    }
+
+    const int V = eng_ref.config().vocab_size;
+    const int H = eng_ref.config().dim;
+    const int n_t1 = 16, n_img = 24, n_t2 = 12;
+    const int n_all = n_t1 + n_img + n_t2;  // 52
+    const int T_total = n_all + 1;          // 53 (with 1 writing chat)
+
+    // Warm up slot 1 so it is a writing chat.
+    std::vector<int> init_w(30);
+    for (int i = 0; i < 30; ++i) init_w[(size_t)i] = 1 + (i * 11 + 3) % (V - 1);
+    if (!eng_ref.forward_tokens_slot(1, init_w.data(), 30, false, nullptr, nullptr, err) ||
+        !eng_mix.forward_tokens_slot(1, init_w.data(), 30, false, nullptr, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic init writer): %s\n", err.c_str());
+        return false;
+    }
+
+    std::vector<int> all_ids((size_t)n_all);
+    for (int i = 0; i < n_t1; ++i) all_ids[(size_t)i] = 1 + (i * 7 + 5) % (V - 1);
+    for (int i = 0; i < n_img; ++i) all_ids[(size_t)(n_t1 + i)] = -1000 - i;
+    for (int i = 0; i < n_t2; ++i) all_ids[(size_t)(n_t1 + n_img + i)] = 1 + (i * 13 + 9) % (V - 1);
+
+    std::vector<uint16_t> img_bf16((size_t)n_img * (size_t)H);
+    for (size_t i = 0; i < img_bf16.size(); ++i) {
+        const float v = 0.05f * std::sin((float)(i % 97) * 0.17f + (float)(i / 97) * 0.03f);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        img_bf16[i] = (uint16_t)(bits >> 16);
+    }
+    const int dec_tok = 1 + 41 % (V - 1);
+    std::vector<int> filler((size_t)T_total);
+    for (int i = 0; i < T_total; ++i) filler[(size_t)i] = 1 + (i * 5 + 2) % (V - 1);
+
+    // Reference: 3 separate ops for slot 0 (text1, picture, text2), each padded to T_total = 53.
+    std::vector<float> ref_logits0, ref_logits1;
+    int ref_greedy0 = -1, ref_greedy1 = -1;
+    {
+        eng_ref.reset_slot(2);
+        std::vector<NcBatchItem> step1(2);
+        step1[0].slot = 0; step1[0].token_ids = all_ids.data(); step1[0].count = n_t1;
+        step1[1].slot = 2; step1[1].token_ids = filler.data(); step1[1].count = T_total - n_t1;
+        if (!eng_ref.forward_batch(step1, err)) {
+            std::fprintf(stderr, "FAIL (mixed_text_pic ref step1): %s\n", err.c_str());
+            return false;
+        }
+        eng_ref.reset_slot(2);
+        std::vector<NcBatchItem> step2(2);
+        step2[0].slot = 0; step2[0].token_ids = all_ids.data() + n_t1;
+        step2[0].emb_bf16 = img_bf16.data(); step2[0].count = n_img;
+        step2[1].slot = 2; step2[1].token_ids = filler.data(); step2[1].count = T_total - n_img;
+        if (!eng_ref.forward_batch(step2, err)) {
+            std::fprintf(stderr, "FAIL (mixed_text_pic ref step2): %s\n", err.c_str());
+            return false;
+        }
+        eng_ref.reset_slot(2);
+        std::vector<NcBatchItem> step3(2);
+        step3[0].slot = 0; step3[0].token_ids = all_ids.data() + n_t1 + n_img; step3[0].count = n_t2;
+        step3[0].need_full_logits = true; step3[0].out_last_logits = &ref_logits0; step3[0].out_greedy_id = &ref_greedy0;
+        step3[1].slot = 2; step3[1].token_ids = filler.data(); step3[1].count = T_total - n_t2;
+        if (!eng_ref.forward_batch(step3, err)) {
+            std::fprintf(stderr, "FAIL (mixed_text_pic ref step3): %s\n", err.c_str());
+            return false;
+        }
+        eng_ref.reset_slot(2);
+        std::vector<NcBatchItem> stepw(2);
+        stepw[0].slot = 1; stepw[0].token_ids = &dec_tok; stepw[0].count = 1;
+        stepw[0].need_full_logits = true; stepw[0].out_last_logits = &ref_logits1; stepw[0].out_greedy_id = &ref_greedy1;
+        stepw[1].slot = 2; stepw[1].token_ids = filler.data(); stepw[1].count = T_total - 1;
+        if (!eng_ref.forward_batch(stepw, err)) {
+            std::fprintf(stderr, "FAIL (mixed_text_pic ref writer): %s\n", err.c_str());
+            return false;
+        }
+    }
+
+    // Packed: [text + picture + text] in ONE NcBatchItem + writing chat in ONE forward_batch (T_total = 53).
+    std::vector<float> mix_logits0, mix_logits1;
+    int mix_greedy0 = -1, mix_greedy1 = -1;
+    NcBatchEmbSpan span{n_t1, n_img, img_bf16.data()};
+    std::vector<NcBatchItem> items(2);
+    items[0].slot = 0;
+    items[0].token_ids = all_ids.data();
+    items[0].emb_spans = &span;
+    items[0].num_emb_spans = 1;
+    items[0].count = n_all;
+    items[0].need_full_logits = true;
+    items[0].out_last_logits = &mix_logits0;
+    items[0].out_greedy_id = &mix_greedy0;
+    items[1].slot = 1;
+    items[1].token_ids = &dec_tok;
+    items[1].count = 1;
+    items[1].need_full_logits = true;
+    items[1].out_last_logits = &mix_logits1;
+    items[1].out_greedy_id = &mix_greedy1;
+
+    if (!eng_mix.forward_batch(items, err)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic forward_batch): %s\n", err.c_str());
+        return false;
+    }
+
+    if (mix_greedy0 != ref_greedy0 ||
+        !duo_test_detail::logits_bit_equal(mix_logits0, ref_logits0, "mixed_text_pic_slot0", 0)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic slot 0): greedy=%d ref=%d\n", mix_greedy0, ref_greedy0);
+        return false;
+    }
+    if (mix_greedy1 != ref_greedy1 ||
+        !duo_test_detail::logits_bit_equal(mix_logits1, ref_logits1, "mixed_text_pic_writer", 1)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic writer): greedy=%d ref=%d\n", mix_greedy1, ref_greedy1);
+        return false;
+    }
+    if (eng_mix.slot_tokens(0) != eng_ref.slot_tokens(0)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic): slot 0 token history mismatch\n");
+        return false;
+    }
+
+    // Invalid overlapping emb_spans must be rejected cleanly.
+    NcBatchEmbSpan bad_spans[2] = {{0, 10, img_bf16.data()}, {8, 4, img_bf16.data()}};
+    std::vector<NcBatchItem> bad_items(1);
+    bad_items[0].slot = 3;
+    bad_items[0].token_ids = all_ids.data();
+    bad_items[0].emb_spans = bad_spans;
+    bad_items[0].num_emb_spans = 2;
+    bad_items[0].count = 16;
+    std::string bad_err;
+    if (eng_mix.forward_batch(bad_items, bad_err)) {
+        std::fprintf(stderr, "FAIL (mixed_text_pic): overlapping emb_spans unexpectedly succeeded\n");
+        return false;
+    }
+
+    std::printf("[nc_batch_test] PASS mixed_text_picture_batch_parity\n");
+    return true;
+}
+
 inline int run_nc_batch_tests() {
     using namespace batch_test_detail;
 
@@ -9538,8 +16033,15 @@ inline int run_nc_batch_tests() {
             ok = ok && test_kquant_batch_8slot_parity(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_parity_counts(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_lifecycle(tmp_pipe_moe_dir);
+            ok = ok && test_pipeline_dflash2_stub(tmp_pipe_moe_dir);
+            ok = ok && test_pipeline_dflash2_delayed_rollback(tmp_pipe_moe_dir);
+            ok = ok && test_one_chat_dflash2_stub(tmp_pipe_moe_dir, 2);
+            TempDirGuard tmp_gdp_dense{(fs::temp_directory_path() / ("nc_batch_gdp_dense_model" + pid_suf)).string()};
+            ok = ok && pipe_test_detail::create_mini_pipeline_moe_model(tmp_gdp_dense.path, false, /*gdp_dense=*/true) &&
+                 test_one_chat_dflash2_stub(tmp_gdp_dense.path, 3) &&
+                 test_single_card_dflash2_stub(tmp_gdp_dense.path) &&
+                 test_single_card_dflash2_taps(tmp_gdp_dense.path);
             ok = ok && test_pipeline_kv_features_and_error(tmp_pipe_moe_dir);
-            ok = ok && test_prompt_pieces_late_card1(tmp_dir);  // no experts on card 1: nothing else waits for it
             ok = ok && test_pipeline_fallbacks(tmp_dir, tmp_mtp_dir);
             ok = ok && test_pipeline_prefill_piece_counts_and_kv(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_prefill_yield(tmp_pipe_moe_dir);
@@ -9550,7 +16052,41 @@ inline int run_nc_batch_tests() {
             ok = ok && test_kv_resident_prefill_scratch(tmp_pipe_moe_dir, NcKvType::BF16);
             ok = ok && test_kv_resident_prefill_scratch(tmp_pipe_moe_dir, NcKvType::Q8_0);
             ok = ok && test_kv_resident_prefill_scratch(tmp_pipe_moe_dir, NcKvType::KVARN65);
+            TempDirGuard tmp_duo_guard{(fs::temp_directory_path() / ("nc_batch_duo_model" + pid_suf)).string()};
+            const std::string& tmp_duo_dir = tmp_duo_guard.path;
+            if (!duo_test_detail::create_mini_duo_model(tmp_duo_dir)) {
+                std::fprintf(stderr, "FAIL: could not create 4-block duo mini-model in %s\n", tmp_duo_dir.c_str());
+                ok = false;
+            } else {
+                ok = ok && test_prompt_pieces_late_card1(tmp_duo_dir);
+                ok = ok && test_duo_bit_identical_logits(tmp_duo_dir);
+                ok = ok && test_duo_one_two_one_chats(tmp_duo_dir);
+                ok = ok && test_duo_checkpoint_rewind_export_reset(tmp_duo_dir);
+                ok = ok && test_async_ckpt_duo_helper_and_steps(tmp_duo_dir);
+                ok = ok && test_async_ckpt_ring_wrap_drop_export(tmp_duo_dir);
+                ok = ok && test_mixed_batch_prefill_decode_parity(tmp_pipe_moe_dir);
+                ok = ok && test_mixed_text_picture_batch_parity(tmp_pipe_moe_dir);
+                ok = ok && test_duo_head_merge();
+                ok = ok && test_duo_lost_partner_recovery(tmp_duo_dir);
+                ok = ok && test_duo_mtp_and_sampling(tmp_mtp_dir);
+                ok = ok && test_duo_quantized(tmp_duo_dir);
+                TempDirGuard tmp_duo_copies_guard{(fs::temp_directory_path() / ("nc_batch_duo_copies" + pid_suf)).string()};
+                ok = ok && test_duo_hot_expert_copies(tmp_duo_copies_guard.path);
+                TempDirGuard tmp_bf16_rtr_guard{(fs::temp_directory_path() / ("nc_batch_bf16_rtr" + pid_suf)).string()};
+                ok = ok && test_bf16_router(tmp_bf16_rtr_guard.path);
+                TempDirGuard tmp_r4_guard{(fs::temp_directory_path() / ("nc_batch_r4_q4k_tq2t" + pid_suf)).string()};
+                ok = ok && test_r4_h1_bf16_router_batch_pipe(tmp_r4_guard.path);
+                ok = ok && test_r4_h2_topk_and_group();
+                ok = ok && test_r4_h3_expert_stream_overlap(tmp_r4_guard.path);
+                ok = ok && test_r4_h4_sibling_multi_m24(tmp_r4_guard.path);
+                ok = ok && test_head_share(tmp_r4_guard.path + "/head_share");
+                ok = ok && test_pipeline_early_queue(tmp_r4_guard.path + "/pipe_early_queue");
+                ok = ok && test_batched_decode_kernels();
+            }
         }
+
+        // ---- RAM + SSD chat store parity tests ----
+        ok = ok && test_chat_store_cuda_suite(tmp_dir, tmp_mtp_dir);
     }
 
     if (ok) {

@@ -51,6 +51,15 @@ void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                      float* k_rot_scratch, float* v_rot_scratch,
                      int pos_start, int T, cudaStream_t stream);
 
+// Batched 1-token KVarN append across 1..4 distinct chats with per-chat positions.
+// Non-sealing tokens (pos & 127 != 127) fuse FWHT-256 + FP16 stage write into one launch;
+// sealing tokens (pos & 127 == 127) delegate to nc_kvarn_append for bit-identical group sealing.
+uint64_t nc_kvarn_append_batch_launches() noexcept;
+void nc_kvarn_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                           const NcKvarnState* states,
+                           float* k_rot_scratch, float* v_rot_scratch,
+                           const int* pos_starts, int count, cudaStream_t stream);
+
 // Update a per-GPU device KvarnAttnPool descriptor to read sealed codes / tok_meta from flat VRAM
 // scratch pointers while reusing `st`'s VRAM grp_meta, sink/tail FP16 stage, and meta.
 void nc_kvarn_write_scratch_desc(const NcKvarnState& st,

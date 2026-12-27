@@ -56,6 +56,14 @@ bool qsa_decode_attn_split_gated_q8(const float* q, const QsaAttnPools& pools, c
                                     const float* q_full, void* xq_out, int64_t n_q, void* stream);
 /// Tests: the int8-KV kernel on INT8 tensor cores (1), v2 (0), or as STRATA_PROMPT_ATTN_IMMA says (-1).
 void qsa_prompt_attn_set_imma(int on);
+/// Tests: select the KVarN prompt-attention kernel: 1 = kvarn_v3 (G==8), 0 = slim mode 6, -1 = env/default.
+void qsa_prompt_attn_set_kvarn_v3(int on);
+/// Name of the KVarN prompt-attention kernel most recently launched ("kvarn_v3", "mode6", or "none").
+const char* qsa_prompt_attn_last_kvarn_kernel();
+/// Tests: decode one 128-dim KVarN slice through the prompt kernel's exact single-round FP32->FP16 decoder.
+void qsa_prompt_attn_kvarn_decode_slice_test(const uint8_t* codes_row, const uint16_t* gm,
+                                             float k_oth, float v_sc, float v_zp,
+                                             bool is_v, int bits, uint16_t* out_f16, void* stream);
 /// HIP: STRATA_HIP_WMMA asks for the matrix-core prompt attention (=1 or =auto) and this device is a gfx11 / gfx12 matrix-core part
 /// that has not switched it off after a failed launch.  The prompt path's 96-slot expert ring follows it.  False off HIP.
 bool qsa_prompt_attn_matrix_cores_requested();

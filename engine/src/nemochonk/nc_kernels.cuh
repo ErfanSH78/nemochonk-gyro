@@ -90,6 +90,10 @@ void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
 
+// Copy BF16 [rows, cols] to float [rows, dst_row_stride] (for DFlash2 tap landing buffer).
+void nc_bf16_to_f32_strided(const __nv_bfloat16* src, float* dst, int rows, int cols,
+                            int dst_row_stride, cudaStream_t stream);
+
 void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                     __nv_bfloat16* out, int T, int H, cudaStream_t stream);
 
@@ -146,6 +150,7 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    bool           f32_exact_bf16 = false; // F32 tensor with all low 16 bits zero, stored in bf16
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
@@ -162,6 +167,18 @@ void nc_linear_f32(cublasHandle_t handle,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
                    size_t scratch_elems = 0);
+
+void nc_bf16_f32_exact_linear(cublasHandle_t handle,
+                              const __nv_bfloat16* A, const __nv_bfloat16* W,
+                              __nv_bfloat16* C, int M, int N, int K,
+                              __nv_bfloat16* deq_scratch, cudaStream_t stream,
+                              size_t scratch_elems = 0);
+
+void nc_bf16_f32_exact_linear_f32(cublasHandle_t handle,
+                                  const __nv_bfloat16* A, const __nv_bfloat16* W,
+                                  float* C, int M, int N, int K,
+                                  __nv_bfloat16* deq_scratch, cudaStream_t stream,
+                                  size_t scratch_elems = 0);
 
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
 void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
@@ -206,12 +223,26 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 
+uint64_t nc_gdp_conv1d_batch_launches() noexcept;
+void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* const* q_sts, const __nv_bfloat16* q_w, int dq,
+                                  const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* const* k_sts, const __nv_bfloat16* k_w, int dk,
+                                  const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* const* v_sts, const __nv_bfloat16* v_w, int dv,
+                                  int B, cudaStream_t stream);
+
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
+uint64_t nc_gdp_recurrence_batch_launches() noexcept;
+void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                             const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                             const float* A_log, const float* dt_bias,
+                             float* const* ssm_states, __nv_bfloat16* out,
+                             int B, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
+                             bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
 // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
 void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
@@ -394,6 +425,9 @@ void nc_idx_kvarn5_init_state(const NcIdxKvarn5State& st, cudaStream_t stream);
 void nc_idx_kvarn5_rewind(const NcIdxKvarn5State& st, int upto_pos, cudaStream_t stream);
 void nc_idx_kvarn5_append(const __nv_bfloat16* k_idx, const NcIdxKvarn5State& st,
                           int pos_start, int T, cudaStream_t stream);
+uint64_t nc_idx_kvarn5_append_batch_launches() noexcept;
+void nc_idx_kvarn5_append_batch(const __nv_bfloat16* k_idx, const NcIdxKvarn5State* states,
+                                const int* pos_starts, int count, cudaStream_t stream);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
@@ -473,12 +507,12 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group (0 = empty pad for GPU-side routing)
+    int32_t count;        // 1..16 tokens in this group (0 = empty pad for GPU-side routing)
 };
 
-// GPU-side MoE routing (all E experts resident in local VRAM, T in 1..8, T * K <= 128):
+// GPU-side MoE routing (all E experts resident in local VRAM, T in 1..16, T * K <= 256):
 // - T == 1: fill flat task arrays for nc_tq_experts_gpu_batched (no host round-trip).
-// - T == 2..8: group T * K picks by ascending expert id and ascending (t, k) within each expert,
+// - T == 1..16: group T * K picks by ascending expert id and ascending (t, k) within each expert,
 //   splitting runs at max_group_size and zero-filling trailing groups[n_groups..T*K-1].count = 0.
 void nc_moe_route_t1_tasks(
     const int32_t* d_topk_ids,
@@ -498,6 +532,23 @@ void nc_moe_route_group(
     const uint8_t* const* d_exp_w1_ptrs,
     const uint8_t* const* d_exp_w2_ptrs,
     int T, int E, int K, int max_group_size,
+    GpuExpertGroup* out_groups,
+    int32_t* out_tok_ids,
+    float* out_weights,
+    int32_t* out_n_groups,
+    cudaStream_t stream);
+
+// Single-CTA fused router top-k + route grouping for T=1..16, T*K<=256 (bit-identical to nc_moe_router_topk + nc_moe_route_group).
+uint64_t nc_moe_topk_and_group_launches() noexcept;  // tests: how often the single kernel below ran
+void nc_moe_router_topk_and_group(
+    const float* router_logits,
+    const float* router_biases,
+    int32_t* topk_ids,
+    float* topk_weights,
+    const uint8_t* const* d_exp_w1_ptrs,
+    const uint8_t* const* d_exp_w2_ptrs,
+    int T, int E, int K, float routed_scale,
+    bool bias_in_score_space, int max_group_size,
     GpuExpertGroup* out_groups,
     int32_t* out_tok_ids,
     float* out_weights,
@@ -572,6 +623,37 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_max_val, int32_t* d_cand_cnt,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
                           cudaStream_t stream);
+void nc_filter_logits_given_max_f32(const float* logits, int V, float temp, float min_p,
+                                    float forced_max, int32_t* d_cand_cnt,
+                                    float* d_cand_val, int32_t* d_cand_id, int max_cands,
+                                    cudaStream_t stream);
+
+// Distinct sentinel written to d_cand_cnt when k_filter_logits*_f32 sees NaN/+Inf
+// (high enough to avoid signed int32 wraparound under concurrent atomicAdd, distinct from normal overflow).
+static constexpr int32_t kNcFilterNanSentinel = 0x40000000;
+
+// Duo-mode single-block BF16 exchange over mapped pinned host memory (no host sync inside a token).
+void nc_duo_swap_bf16(const __nv_bfloat16* send0, int n_send0,
+                      const __nv_bfloat16* send1, int n_send1,
+                      __nv_bfloat16* recv0, int n_recv0,
+                      __nv_bfloat16* recv1, int n_recv1,
+                      uint16_t* h_mine, const volatile uint16_t* h_his, int slot_elems,
+                      uint32_t* my_flag, const volatile uint32_t* his_flag,
+                      uint32_t seq, uint32_t* d_bad, uint64_t timeout_ns,
+                      bool wait_partner, bool skip_signal, cudaStream_t stream,
+                      float* accum_f32 = nullptr, int n_accum = 0,
+                      const int32_t* check_ids = nullptr, int n_check_ids = 0);
+
+// Duo-mode single-block row-split [T, N] BF16 exchange: copies my [T, my_cols] to host & dst,
+// then reads partner's [T, his_cols] from host directly into dst.
+void nc_duo_swap_split_bf16(const __nv_bfloat16* my_src, __nv_bfloat16* dst,
+                            int T, int full_cols,
+                            int my_col_off, int my_cols,
+                            int his_col_off, int his_cols,
+                            uint16_t* h_mine, const volatile uint16_t* h_his, int slot_elems,
+                            uint32_t* my_flag, const volatile uint32_t* his_flag,
+                            uint32_t seq, uint32_t* d_bad, uint64_t timeout_ns,
+                            bool skip_signal, cudaStream_t stream);
 
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,

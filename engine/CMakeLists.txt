@@ -846,6 +846,9 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+if(TARGET strata_kernels)
+  target_sources(strata_kernels PRIVATE src/kernels/cuda/kv_kvarn.cu)
+endif()
 
 strata_cpu_kernels()
 
@@ -1049,6 +1052,18 @@ endif()
 if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/hit_cpu_order_parity.cu")
   add_executable(hit_cpu_order_parity bench/micro/hit_cpu_order_parity.cu)
   target_link_libraries(hit_cpu_order_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+endif()
+
+if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/kv_kvarn_parity.cpp")
+  add_executable(kv_kvarn_parity tests/cuda/kv_kvarn_parity.cpp)
+  target_link_libraries(kv_kvarn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_kvarn_parity COMMAND kv_kvarn_parity)
+endif()
+if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/kv_kvarn_session_test.cpp")
+  add_executable(kv_kvarn_session_test tests/cuda/kv_kvarn_session_test.cpp)
+  target_include_directories(kv_kvarn_session_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_kvarn_session_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_kvarn_session_test COMMAND kv_kvarn_session_test)
 endif()
 
 strata_cpu_tests()

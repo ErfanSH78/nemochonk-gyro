@@ -240,4 +240,22 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
 
+// --conversation-spill-direct: a session file's K/V streamed into `session` while the file is read
+// (SessionReadLimits::on_kv_layer, bound to layer()), so the whole K/V never sits in RAM.  The first layer() call
+// checks the head as conversation_snapshot_validate does (geometry, layer range, live state, checkpoints, layer
+// count) before anything is written; every call checks its layer, then copies it to its pool.  finish(), once the
+// read succeeded (the payload hash is checked only at the end): every layer seen, the running state mounted.
+// `touched`: a layer reached the session.  A failure after that leaves the session's K/V of two conversations and
+// its running state of the old one: the caller must not continue from either (it reads the prompt from token 0).
+struct ConversationKvStream {
+    SessionState& session;
+    const ModelGeometry& g;
+    const QsaState* draft = nullptr;   // the draft layer's K/V, the file's last layer (null: no draft layer)
+    size_t seen = 0;
+    bool touched = false;
+    bool copy_failed = false;   // a layer's copy to its pool failed (a CUDA failure: the caller ends, as for any restore)
+    bool layer(const SavedConversation& head, size_t j, ConversationKv& kv, std::string& error);
+    ConversationRestore finish(const SavedConversation& head, std::string& error);
+};
+
 } // namespace strata::core

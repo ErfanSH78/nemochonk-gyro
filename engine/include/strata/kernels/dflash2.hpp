@@ -93,7 +93,7 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
-/// rows <= 8, H <= 3072 (H a multiple of 32).
+/// H <= 3072 (H a multiple of 32); when block_len > 0, each row resets its 2-tap convolution at (row % block_len) == 0.
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
@@ -198,5 +198,35 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                        void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+
+/// Batched planar quantization of rows gathered from per-row device pointers row_ptrs[0..total_rows-1], each [K].
+void df2_quant_rows_batch(const float* const* row_ptrs, int K, int total_rows, void* xq, float* xd, void* stream);
+
+/// Batched context KV ring write: writes each row r in 0..rows-1 into chat = row_chat[r]'s head-major float ring
+/// (kring_ptrs[chat], vring_ptrs[chat]) and stamps tag_ptrs[chat][slot] with (chat_epoch[chat] << 32 | pos[r]).
+void df2_kv_ring_batch(const float* kin, const float* vin, const float* gk,
+                       const int32_t* pos, const int32_t* row_chat, const float* table,
+                       float* const* kring_ptrs, float* const* vring_ptrs,
+                       int slots, int rows, int heads, float eps, void* stream,
+                       int64_t* const* tag_ptrs = nullptr, const int32_t* chat_epoch = nullptr);
+
+/// Batched float-ring attention for n_chats chats, each with block_len <= kDf2Rows block rows attending over its own
+/// head-major float KV ring (kring_ptrs[chat], vring_ptrs[chat], tag_ptrs[chat], chat_epoch[chat], anchor_pos[chat]).
+/// Partials are [n_chats][kDf2MaxChunks][q_heads / 4][32][130]; output xq/xd are packed [n_chats * block_len][q_heads * 128].
+void df2_attention_batch(const float* q, float* const* kring_ptrs, float* const* vring_ptrs,
+                         const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                         int n_chats, int block_len, int ring_slots, int window, int q_heads, int kv_heads,
+                         float* part, void* xq, float* xd, void* stream,
+                         int64_t* const* tag_ptrs = nullptr, const int32_t* chat_epoch = nullptr, bool causal = false);
+
+/// Pack draft rows 1..n_drafts of each chat (stride block_len rows in fn) contiguously into out[n_chats * n_drafts][N].
+void df2_gather_draft_rows(const float* fn, int n_chats, int block_len, int n_drafts, int N, float* out, void* stream);
+
+/// Batched candidate selector walk for n_chats chats, each with rows_per_chat packed rows and its own anchor_tok[chat].
+void df2_select_batch(const float* hp, const float* unary, const int32_t* tok,
+                      const uint16_t* pred_cb, const uint16_t* succ_cb, int rank,
+                      int n_chats, int rows_per_chat, const int32_t* anchor_tok,
+                      int32_t* out_tok, float* out_prob, void* stream,
+                      bool cb_q4 = false, float* pair_scratch = nullptr);
 
 }  // namespace strata::kernels

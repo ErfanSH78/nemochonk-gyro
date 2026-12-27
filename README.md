@@ -4,13 +4,15 @@ This fork of [Strata](https://github.com/Niko1221/Strata) runs agentionai's Gyro
 
 | File | Hardware | Chats at once | Writing, tokens/s, all chats together |
 |---|---|---:|---:|
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 104 |
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 315 |
-| Gyro-S | RTX 4090 Laptop 16 GB, Windows, 58% of the experts on the card | 1 | 107 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 151 |
+| Gyro-M-Fast | the same, with the [DFlash2 drafter](#drafting) | 1 | 146 to 209 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 390 |
+| Gyro-S | RTX 4090 Laptop 16 GB, Windows, 56% of the experts on the card | 1 | 106 to 115 |
+| Gyro-S | the same laptop, with the DFlash2 drafter | 1 | 112 to 135 |
 
-That's without a drafter. Long prompts read at about 4,060 tokens/s on the two 2080 Tis and 3,870 on the laptop.
+With the drafter, JSON is the fastest because it is the easiest to guess. Long prompts read at about 4,060 tokens/s on the two 2080 Tis and 3,870 on the laptop.
 
-The fork is experimental, NVIDIA only, and based on Strata commit 1503ce9f3. For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
+The fork is experimental, NVIDIA only, and based on Strata commit 1503ce9f3. It runs Qwen3.8-Flash-Next and Qwen4 35B too, see [Qwen models](#qwen-models). For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
 ## What this fork adds
 
@@ -21,9 +23,12 @@ The fork is experimental, NVIDIA only, and based on Strata commit 1503ce9f3. For
 | Compressed search index, 8 bits or 5-bit KVarN | `--kv-idx q8`, `kvarn5` | off |
 | Part of the chat memory in normal RAM | `--kv-resident 32768` | off |
 | Up to 8 chats at once | `--parallel 8` | 1 |
-| Two cards working at the same time | `--gpus 2 --pipeline 1 --split 21` | off |
-| Drafting with an MTP file | `--mtp 1 --mtp-gguf FILE` | off |
-| [Thinking guard](#thinking-guard) against endless reasoning | `--think-budget 8192` | off |
+| Two cards working at the same time | `--gpus 2 --pipeline 1 --split 20` | off |
+| [Drafting](#drafting) with a DFlash2 file | `--draft dflash2 --draft-model FILE --mtp-draft-vocab LIST` | off |
+| [Drafting](#drafting) with an MTP file | `--mtp 1 --mtp-gguf FILE` | off |
+| [Pictures](#pictures) read before the request comes | `POST /v1/images/prepare` | |
+| [Thinking guard](#thinking-guard) against endless reasoning | `--think-budget 8192` | on, 8,192 |
+| [Saved chats](#saved-chats), in RAM and on the SSD | `--conversation-spill-dir FOLDER` | off |
 | Missing experts computed on the card, not the processor | automatic from about 20 GB/s PCIe | on |
 | Experts beside the mixer on a second stream | `STRATA_NC_EXPERT_STREAM` | on for RTX 20 |
 | Fewer kernel launches under Windows | `--cuda-graph 1` | off |
@@ -46,36 +51,43 @@ On Windows, use the "x64 Native Tools Command Prompt for VS". The model files ar
 
 ### Two 22 GB cards, eight chats
 
-    ./build/strata-nemochonk --model NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf --port 8080 --gpus 2 --pipeline 1 --split 21 --chunk 2048 --kv kvarn65 --kv-idx kvarn5 --kv-resident 32768 --parallel 8 --ctx 400000 --reasoning none --temp 1 --top-p 1 --min-p 0.005
+    ./build/strata-nemochonk --model NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf --port 8080 --gpus 2 --pipeline 1 --split 20 --chunk 2048 --kv kvarn65 --kv-idx kvarn5 --kv-resident 32768 --parallel 8 --ctx 400000 --temp 1 --top-p 1 --min-p 0.005
 
-Each chat can grow to 400,000 tokens, and all experts stay on the cards. `--reasoning none` turns thinking off; `low`, `high` or `max` turn it on.
+Each chat can grow to 400,000 tokens, and all experts stay on the cards. `--reasoning none` turns thinking off. Leave it out and the model thinks at `max`; a request can pick its own level with `reasoning_effort`.
 
 ### One 16 GB card, Windows
 
-    build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --chunk 4096 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
+    build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --chunk 4096 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --temp 1 --top-p 1 --min-p 0.005
 
-Close programs that use the graphics card, chat for a few minutes, then restart the server once. **The 107 needs that restart:** the engine counts which experts your chats use, saves the counts next to the model in a `.eprof` file, and loads the busiest ones first at the next start. (`--expert-profile off` disables this.)
+Close programs that use the graphics card, chat for a few minutes, then restart the server once. **The speed in the table needs that restart:** the engine counts which experts your chats use, saves the counts next to the model in a `.eprof` file, and loads the busiest ones first at the next start. (`--expert-profile off` disables this.)
 
 If you get less, look at the startup log:
 
 - `--cuda-graph: coalesced decode / verify segments and T=1 experts run as CUDA graphs` means the flag works.
 - `eprof=1` in the `Loaded in` line means it found the saved expert file.
 - `experts=...` in the `GPU 0` line shows how many of the 512 experts per layer fit on the card. I had 284 with `--chunk 4096` and 296 without it.
-- `cold-expert GPU prefill ON, decode(T<=8) ON` follows the PCIe probe, which showed 23.8 GB/s here.
+- `cold-expert GPU prefill ON, decode(T<=8) ON` follows the PCIe probe, which showed 23.8 GB/s here. Builds from before 27 December probed only once, sometimes while the laptop's link was still asleep; they then read 6.7 or 12.2 GB/s, switched this off, and took 134 seconds for a 22,000-token prompt instead of 7. Rebuild if you see such a number.
 
 ## Thinking guard
 
-With thinking on, this model can go round in circles for thousands of tokens. The guard stops that in up to three stages:
+This model likes to go round in circles once it thinks. Three things stop it, all on by default when you run the server:
 
-    --reasoning high --think-budget 8192 --think-nudge 400 --think-revisit "2400:I keep going back and forth on this. What I already have points to" --think-revisit "5000:I already decided this, and repeating the analysis won't change it. So my answer is"
+- After 5,000 thinking tokens and five more sentences that start with "wait", "actually", "let me re-check" and the like, the engine writes a reminder into the model's thoughts: "Stop. I already decided this; repeating the analysis won't change it. Next step:"
+- With 256 tokens left, it tells the model to finish the thought.
+- At 8,192 tokens it closes the thinking, and the answer starts.
 
-- `--think-revisit N:TEXT` counts sentences that start with "wait", "actually", "let me re-check" and the like. After N thinking tokens and five more such sentences, it writes TEXT into the model's thoughts and lets it carry on. You can give several stages. `--think-revisit-count` changes the five; `--think-revisit-phrases "A|B"` replaces the word list.
-- `--think-budget N` is the limit. With `--think-nudge` tokens left (400 by default), the engine writes "That is enough checking. The option that holds up best is", and the model finishes the sentence. `--think-nudge-msg` changes the text.
-- At the limit it writes "I'll settle on that and answer now." and closes the thinking (`--think-end-msg`).
+| Flag | What it changes |
+|---|---|
+| `--think-budget N` | the limit; `0` turns the guard off |
+| `--think-nudge N`, `--think-nudge-msg TEXT` | when the warning comes, and its text |
+| `--think-end-msg TEXT` | the last sentence of the thinking |
+| `--think-revisit N:TEXT` | your own reminder instead of the built-in one; repeat the flag for several, `0` for none |
+| `--think-revisit-count N` | how many such sentences it takes (5) |
+| `--think-revisit-phrases "A\|B"` | your own word list |
 
 End your own texts mid-sentence and without a trailing space, so the model continues them. The engine waits up to about 200 tokens for a finished sentence before it inserts one. A request can set its own limit with `reasoning_budget_tokens`, where `0` turns the guard off. It works in the server (`--port`), with or without drafting.
 
-On 48 hard picture questions with a limit of 1,200, the first version cut the average thinking (geometric mean) from 2,314 to 1,129 tokens and the longest from 13,076 to 1,360. Right answers went from 28 to 30. Ordinary tasks:
+On 48 hard picture questions with a limit of 1,200, far tighter than the default, the first version cut the average thinking (geometric mean) from 2,314 to 1,129 tokens and the longest from 13,076 to 1,360. Right answers went from 28 to 30. Ordinary tasks:
 
 | Tasks right | Without | With |
 |---|---:|---:|
@@ -86,26 +98,96 @@ On 48 hard picture questions with a limit of 1,200, the first version cut the av
 
 `--think-revisit` came later and isn't part of these numbers.
 
-## Drafting (MTP)
+## Saved chats
 
-    --mtp 1 --mtp-gguf MTP-FILE.gguf --mtp-depth 3 --mtp-draft-p-min 0.8 --mtp-draft-vocab LIST.bin
+    --conversation-spill-dir /path/on/ssd --conversation-cache-mib 8192 --conversation-spill-mib 65536
 
-A small extra model guesses the next words and the big one checks them. My best setup is a 4-bit MTP file, at most three guesses, a stop when the drafter is less than 80% sure, and a list of 65,536 words to guess from. Build the list with `tools/nc_draft_vocab.py`, because lists made for other models use different token numbers.
+A chat that loses its place on the card, or whose server stops, continues later without reading its text again. The files survive a restart.
 
-Tokens/s on 2x RTX 2080 Ti at temperature 1, on the build of 22 December, which wrote plain text at about 90 instead of 104:
+- `--conversation-cache-mib` is the RAM for resting chats. With `0`, the default, they go straight to the SSD; use that on a machine with little free memory.
+- `--conversation-spill-mib` caps the folder (64 GiB). The oldest chats go first.
+- Every chat keeps up to 10 save points (`--prompt-cache`), one every 28,672 tokens (`--prompt-cache-every`), so an edited or shortened chat rereads only the part after the last one that still matches.
+- One more save point sits right after the system prompt and the tools. New chats with the same start share it, which is what makes agents with a 28,000-token prompt start quickly.
 
-| | No drafting | MTP | N-gram, up to 5 |
-|---|---:|---:|---:|
-| 1 chat, code | 88.5 | 110.7 | 84.3 |
-| 1 chat, prose | 88.5 | 94 | 83.5 |
-| 1 chat, JSON | 87.1 | 116.1 | 87.5 |
-| 1 chat, editing given code | 88.4 | 119.4 | 167.9 |
-| 8 chats, code | 250 | 153 | 131 |
-| 8 chats, prose | 253 | 133 | 148 |
+On a stop signal the server spends up to 15 seconds writing the chats that aren't on the SSD yet. Change `--kv` or `--kv-idx` and old files no longer fit; the server then reads those chats afresh.
 
-Use it for a single chat. With eight it always loses, since `--pipeline 1` can't draft. N-gram drafting (`--lookup 3`) needs no extra file and wins when the answer repeats the prompt.
+## Qwen models
 
-The drafter proposes its most likely word. `--mtp-draft-temp 1` makes it draw at random, within `--mtp-draft-top-k`, `--mtp-draft-top-p` and `--mtp-draft-min-p`, but that was slower (94.2 against 96.6 tokens/s).
+Strata compiles the model's shape into the program, so one source tree gives three programs. One script builds them all, and one start command reads your model file and picks the right one:
+
+    python tools/build_engines.py engines --arch 89
+    python terminal/strata_start.py --engines engines --config my-model.json
+
+| Program | Models |
+|---|---|
+| `strata-flash-next` | Qwen3.8-Flash-Next |
+| `strata-q4-lite` | Qwen4 35B-A3B |
+| `strata-nemochonk` | NemoChonk Nano 95B-A7B |
+
+The config is the JSON file Strata's own server uses. For NemoChonk it's just the flags from this guide: `{"host": "127.0.0.1", "port": 8080, "args": ["--model", "FILE.gguf", "--ctx", "163840"]}`.
+
+## Drafting
+
+A small extra model guesses the next words and the big one checks them. The text stays the big model's own: a guess counts only if it equals the token the big model draws itself.
+
+### DFlash2
+
+    --draft dflash2 --draft-model tlwu-dflash2-q4.pack --mtp-draft-vocab nc_dv_65536.bin
+
+Add this to either command above. One card works with a single chat (`--parallel 1`). The drafter is [tlwu's DFlash2 model](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2). Convert it once:
+
+    python terminal/tools/nemochonk_dflash2_pack.py model.safetensors config.json mask_row.f32 tlwu-dflash2-q4.pack
+
+The script fetches the small `mask_row.f32` by itself. `tools/nc_draft_vocab.py --out-prefix nc_dv` builds the word list; lists made for other models use different token numbers.
+
+Tokens/s on 2x RTX 2080 Ti at temperature 1, all chats together:
+
+| | No drafting | DFlash2 |
+|---|---:|---:|
+| 1 chat, code | 151 | 173 |
+| 1 chat, JSON | 151 | 209 |
+| 1 chat, tool calls | not measured | 191 |
+| 1 chat, prose | 151 | 146 |
+| 2 chats, code / JSON / prose | 212 / 212 / 181 | 254 / 298 / 205 |
+| 4 chats, code / JSON / prose | 289 / 297 / 276 | 304 / 331 / 288 |
+| 8 chats, code / JSON / prose | 390 / 402 / 380 | 398 / 400 / 378 |
+
+And on the RTX 4090 Laptop with Gyro-S and `--kv-idx kvarn5`, one chat, two starts per column:
+
+| | No drafting | DFlash2 |
+|---|---:|---:|
+| Code | 111 | 117 |
+| JSON | 114 | 135 |
+| Tool calls | 106 | 112 |
+| Prose | 115 | 115 |
+
+The gain is smaller there because the drafter takes 474 MB of the card, which pushes 560 experts out to normal RAM, and every guess can need experts that aren't on the card.
+
+One chat gets up to 7 guesses per step, several chats up to 3 each. The engine measures its own step times and stops guessing where plain writing is faster; with 8 chats it never guesses. The 4-bit pack was as fast as the 8-bit one or faster everywhere.
+
+### MTP and n-gram
+
+    --mtp 1 --mtp-gguf MTP-FILE.gguf --mtp-depth 3 --spec-min-p 0.8 --mtp-draft-vocab LIST.bin
+
+Since plain writing got faster, MTP on two RTX 2080 Ti only helps a single chat that writes JSON (169 tokens/s with the 4-bit file). Code drops to 145 and prose to 113, and 8 chats fall to about 165. N-gram drafting (`--lookup 3`) needs no extra file and wins when the answer repeats the prompt, such as editing given code.
+
+## Pictures
+
+With `--mmproj`, the server starts on a picture as soon as the request arrives, while other chats keep writing. On one RTX 2080 Ti the vision part takes 0.42 s for 1280x720 and 0.64 s for 1920x1080.
+
+If your program has the picture before it has the question, send it ahead. The server accepts this with `--parallel` 2 or more, or with saved chats on (`--conversation-spill-dir DIR`):
+
+- `POST /v1/images/prepare` with `{"image": "data:image/png;base64,...", "stream": "desktop"}` runs the vision part. When several pictures of one `stream` wait, only the newest is read.
+- A normal chat request with `max_tokens` 0 reads the whole prompt ahead without writing anything. The real request then takes over from there.
+
+Time to the first word for a 1280x720 screenshot, one chat, 2x RTX 2080 Ti:
+
+| | ms |
+|---|---:|
+| Before these changes | 1,531 |
+| Picture arrives with the request | 1,080 |
+| Picture sent ahead | 742 |
+| Whole request read ahead | about 590 |
 
 ## Prompt reading speed
 
@@ -137,6 +219,8 @@ Short prompts on the laptop, build of 23 December:
 | about 46 tokens | 134 ms | 11 |
 | about 100 tokens | 170 ms | 12 |
 | about 240 tokens | 208 ms | 12 |
+
+Agents mostly send short steps into a long chat. Time to the first word with 100,000 tokens of context and 140 new ones, 2x RTX 2080 Ti: 329 ms with one chat, 383 ms with four at once (1,089 before short reads shared a pass).
 
 ## What makes it fast on a 16 GB card
 

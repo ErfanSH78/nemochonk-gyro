@@ -337,7 +337,9 @@ public:
         const int p_first = first_inst_end(prompt, prompt_len);
         const int s_first = first_inst_end(s.tokens.data(), (int)s.tokens.size());
         if (p_first > 0 || s_first > 0) {
-            if (p_first <= 0 || s_first <= 0) return false;
+            if (p_first <= 0) return false;
+            // A read-ahead stopped inside its first turn: usable by any prompt that starts with all it has read.
+            if (s_first <= 0) return !s.tokens.empty() && agreement(s.tokens, prompt, prompt_len) == (int)s.tokens.size();
             const int shared = agreement(s.tokens, prompt, prompt_len);
             if (shared < p_first) return false;
             if (s.turn_end > 0 && shared >= s.turn_end) return true;
@@ -346,6 +348,45 @@ public:
             return false;
         }
         return best_slot_prefix(s, prompt, prompt_len) > 0;
+    }
+
+    // How far a request must agree with the read-ahead prompt `ra` to be the request it was made for: up to the
+    // first picture of the last turn (a screen may change until the real request comes), or through the last
+    // user/tool turn if that has no picture.
+    static int read_ahead_floor(const std::vector<int>& ra) {
+        const int guess = last_prompt_turn_end(ra.data(), (int)ra.size());
+        int start = guess;  // first token of the last turn: right after the last reply
+        while (start > 0 && ra[(size_t)start - 1] != kNcTokEos) --start;
+        for (int i = start; i < guess; ++i) {
+            if (ra[(size_t)i] <= -2) return i;  // picture token
+        }
+        return guess;
+    }
+
+    // `turn_end` for a slot filled by the read-ahead `ra`; `tokens` is what the slot holds now.
+    static int read_ahead_turn_end(const std::vector<int>& ra, const std::vector<int>& tokens) {
+        const int n = (int)tokens.size();
+        if (n > (int)ra.size()) return last_prompt_turn_end(tokens.data(), n);  // late read-ahead: the slot holds more
+        return std::min(read_ahead_floor(ra), n);
+    }
+
+    // True iff the running read-ahead `ra` should stop for the real request `prompt`: it was made for that request
+    // (or for an earlier wording of a chat past its first two exchanges), and the router would then pick its slot
+    // with something to reuse. `get_ckpts()` returns the slot's save points; it is only called when needed.
+    template <class GetCkpts>
+    static bool should_stop_read_ahead(const std::vector<int>& ra, const std::vector<int>& tokens,
+                                       GetCkpts&& get_ckpts, const std::vector<int>& prompt) {
+        const int len = (int)prompt.size();
+        const int shared = agreement(ra, prompt.data(), len);
+        if (shared < read_ahead_floor(ra)) {
+            const int mature = third_turn_end(prompt.data(), len);
+            if (mature <= 0 || shared < mature) return false;
+        }
+        NcSlotRecord r;
+        r.tokens = tokens;
+        r.checkpoint_tokens = get_ckpts();
+        r.turn_end = read_ahead_turn_end(ra, tokens);
+        return is_same_chat(r, prompt.data(), len) && best_slot_prefix(r, prompt.data(), len) > 0;
     }
 
     static bool is_protected_long_chat(const NcSlotRecord& s, int64_t now_ms) {

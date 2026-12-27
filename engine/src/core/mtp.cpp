@@ -415,26 +415,49 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
 #endif
 }
 
-// --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format)
-bool MtpDrafter::make_q4_head(std::string& err) {
+static constexpr int64_t kQ4HeadChunk = 4096;   // make_q4_head's rows per gather (bind_bytes prices the chunk buffer)
+
+// --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format).  The rows (ids: the subset's token ids, on the host) are
+// gathered from the main head on its card (head_dev) a chunk at a time and converted on the host, so dhead_ is only ever Q4_0-sized
+// (bind, mtp_draft_head_row_cap): a full-width copy kept ~104 MiB of a 106,299-token Q8_0 subset allocated and unused.
+bool MtpDrafter::make_q4_head(const int32_t* ids, int head_dev, std::string& err) {
 #ifdef STRATA_MTP_Q4
     const int64_t N = g_->n_embd;
     if (N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
-    std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
-    if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "mtp: reading the draft head"; return false; }
+    const int64_t chunk = std::min<int64_t>(n_dvocab_, kQ4HeadChunk);
+    std::vector<uint8_t> src((size_t) chunk * in_row), dst((size_t) n_dvocab_ * out_row);
     std::vector<float> row((size_t) N);
-    for (int64_t r = 0; r < n_dvocab_; ++r) {
-        if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
-        mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
+    const char* fail = nullptr;
+    {
+        const OnDevice on_head(head_dev >= 0 ? head_dev : device_);
+        void* tmp = nullptr;
+        int32_t* dv = nullptr;
+        if (cudaMalloc(&tmp, src.size()) != cudaSuccess || cudaMalloc((void**) &dv, (size_t) chunk * sizeof(int32_t)) != cudaSuccess)
+            fail = "mtp: --mtp-q4: no room to convert the draft head";
+        for (int64_t r0 = 0; fail == nullptr && r0 < n_dvocab_; r0 += chunk) {
+            const int64_t n = std::min<int64_t>(chunk, n_dvocab_ - r0);
+            if (cudaMemcpy(dv, ids + r0, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) { fail = "mtp: copying the draft head's token ids"; break; }
+            strata::kernels::gather_rows((const uint8_t*) head_->weights(), (int64_t) in_row, dv, n, (uint8_t*) tmp, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess ||
+                cudaMemcpy(src.data(), tmp, (size_t) n * in_row, cudaMemcpyDeviceToHost) != cudaSuccess) { fail = "mtp: reading the draft head"; break; }
+            for (int64_t r = 0; r < n; ++r) {
+                if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { fail = "mtp: --mtp-q4 cannot read the head's format"; break; }
+                mtp_quant_q4_0(row.data(), dst.data() + (size_t) (r0 + r) * out_row, N);
+            }
+        }
+        if (tmp) cudaFree(tmp);
+        if (dv) cudaFree(dv);
     }
-    // the Q4_0 rows replace the subset in place (the buffer holds the wider of the two rows: bind, mtp_draft_head_row_cap)
+    if (fail != nullptr) { err = fail; return false; }
     if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
     dhead_type_ = GGML_Q4_0;
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
-                 (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
+                 (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) n_dvocab_ * (double) in_row / 1048576.0);
     return true;
 #else
+    (void) ids;
+    (void) head_dev;
     err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
     return false;
 #endif
@@ -793,9 +816,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
+    const bool kv_kvarn_was = qsa_kv_kvarn();
+    const int kv_kvarn_kb_was = qsa_kv_kvarn_k_bits();
+    const int kv_kvarn_vb_was = qsa_kv_kvarn_v_bits();
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
-    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+    qsa_set_kv_kvarn(false);
+    if (kv_hybrid_was || kv_kvarn_was) qsa_set_kv_int8(true);   // drafter under --kv k8v4 / --kv kvarn5: plain INT8
     uint64_t sb = 0;
     const bool vram_ring_slot = (shared != nullptr && kv_only_slot_ && window > 0 && window < max_cells);
     if (vram_ring_slot) {
@@ -809,6 +836,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
             qsa_set_kv_int8(kv_int8_was);
             qsa_set_kv_hybrid(kv_hybrid_was);
+            qsa_set_kv_kvarn(kv_kvarn_was, kv_kvarn_kb_was, kv_kvarn_vb_was);
             err = "mtp: the ring K/V state does not fit";
             return false;
         }
@@ -817,6 +845,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             state_arena_ = nullptr;
             qsa_set_kv_int8(kv_int8_was);
             qsa_set_kv_hybrid(kv_hybrid_was);
+            qsa_set_kv_kvarn(kv_kvarn_was, kv_kvarn_kb_was, kv_kvarn_vb_was);
             err = "mtp: ring state init failed";
             return false;
         }
@@ -843,6 +872,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
+    qsa_set_kv_kvarn(kv_kvarn_was, kv_kvarn_kb_was, kv_kvarn_vb_was);
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
@@ -1146,7 +1176,13 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            if (size >= 4 && size % 4 == 0) {   // the subset's rows as bind allocates them (Q4_0 with --mtp-q4: mtp_draft_head_row_cap)
+                const int64_t n = (int64_t) (size / 4);
+                const int64_t cap = strata::core::mtp_draft_head_row_cap((int64_t) head_row_bytes, g_ ? g_->n_embd : 0, q4_head_);
+                bytes += (uint64_t) n * (uint64_t) cap + (uint64_t) size;
+                if (q4_head_)   // make_q4_head's chunk of native rows and their ids, freed after the conversion
+                    bytes += (uint64_t) std::min<int64_t>(n, kQ4HeadChunk) * (head_row_bytes + sizeof(int32_t));
+            }
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
@@ -1404,19 +1440,21 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
+            // --mtp-q4 head/all: the buffer holds the Q4_0 rows only (make_q4_head gathers and converts them a chunk at a time; #5841)
             const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
-                draft_head_hint(n_dvocab_, row_bytes);
+                draft_head_hint(n_dvocab_, head_cap);
                 return false;
             }
             cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
-            if (head_dev >= 0 && head_dev != device_) {
+            if (q4_head_) {
+                // --mtp-q4: make_q4_head below gathers and converts the rows into the Q4_0-sized buffer
+            } else if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
                 void* tmp = nullptr;
@@ -1446,10 +1484,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             cudaDeviceSynchronize();
             vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                         (double) (n_dvocab_ * head_cap) / 1048576.0);
             dhead_type_ = head->type();
             dhead_plain_ = !q4_head_;
-            if (q4_head_ && !make_q4_head(err)) return false;
+            if (q4_head_ && !make_q4_head((const int32_t*) raw.data(), head_dev, err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
@@ -2756,6 +2794,111 @@ void flush_mtp_profile_and_timing() {
     if (g_mp.on) g_mp.report();
 }
 }  // namespace
+
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err) {
+    err.clear();
+#if defined(STRATA_GPU_METAL)
+    (void) T; (void) tokens; (void) p; (void) a;
+    return false;
+#else
+    if (dl_pending_ || chain_rule_ || coupled_active_ || chain_live_ || mtp_sparse_kv_on_) return false;
+    if (!decode_ready(err)) return false;
+    const OnDevice on_device(device_);
+    if (!drain_pending(err)) return false;
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (!mtp_catchup_all()) T = a + 1;
+    const int tier = vocab_tier_.step_round(tokens, T);
+    if (!capture_round(T, false, tier, err)) return false;
+    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    if (max_steps < 1) return false;
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, false, tier, err)) return false;
+    dl_t0_ = Clock::now();
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        put(t, p + t);
+    }
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));
+    for (int j = 1; j < max_steps; ++j)
+        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
+    for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    if (cudaGraphLaunch(round_exec_[tier][T], cs_) != cudaSuccess) {
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int j = 1; j < max_steps; ++j) {
+        if (cudaGraphLaunch(step_exec_[tier][j], cs_) != cudaSuccess) {
+            err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    (void) cudaStreamQuery(cs_);
+    dl_pending_ = true;
+    dl_steps_ = max_steps;
+    dl_tok_ = tokens[a];
+    return true;
+#endif
+}
+
+bool MtpDrafter::draft_finish(int32_t* drafts, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) drafts; err = "mtp: draft_finish on Metal";
+    return false;
+#else
+    if (!dl_pending_) { err = "mtp: draft_finish without draft_launch"; return false; }
+    dl_pending_ = false;
+    const OnDevice on_device(device_);
+    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+    const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+    int32_t ple_prev[2] = {do_ple ? pss->ple_prev[0] : 0, do_ple ? pss->ple_prev[1] : 0};
+    auto prefetch_ple = [&](int32_t tok) {
+        if (!do_ple || tok < 0) return;
+        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+        strata::kernels::ngram_rows(&tok, ple_prev, 1, pss->ple.consts, rows16);
+        ple_prev[0] = ple_prev[1];
+        ple_prev[1] = tok;
+        pss->ple.table->prefetch_rows(rows16);
+    };
+    prefetch_ple(dl_tok_);
+    progress_at("mtp draft: waiting for the GPU");
+    for (int j = 0; j + 1 < dl_steps_; ++j) {
+        uint32_t spins = 0;
+        while (((volatile int32_t*) h_out_)[j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+            strata_cpu_pause();
+#endif
+            if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+        drafts[j] = ((volatile int32_t*) h_out_)[j];
+        prefetch_ple(drafts[j]);
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int last = dl_steps_ - 1;
+    drafts[last] = ((volatile int32_t*) h_out_)[last];
+    prefetch_ple(drafts[last]);
+    for (int j = dl_steps_; j < max_t_ - 1; ++j) drafts[j] = 0;
+    ms_draft += ms_since(dl_t0_);
+    ++rounds;
+    return true;
+#endif
+}
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {

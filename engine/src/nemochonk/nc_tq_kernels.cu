@@ -2107,6 +2107,287 @@ k_tq_moe_w2_grouped_tex(const uint8_t* __restrict__ inter_act_img,
         }
     }
 }
+
+// Single-launch W1 grouped texture kernel for n_tokens in 2..8 (KB=8, grp.count <= 8).
+// Dispatches per-group by grp.count: 1 -> R=4 TexN=3, 2..4 -> R=4 TexN, 5..8 -> R=2 TexN (mt8).
+// HadW2 is templated so the common HadW2=false path stays at 127 regs / 0 spills on sm_75.
+template <int KB, int TexN, bool HadW2>
+__global__ void __launch_bounds__(128, 4)
+k_tq_moe_w1_grouped_tex8(const uint8_t* __restrict__ latent_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         uint8_t* __restrict__ inter_act_img,
+                         int L, int I,
+                         size_t l_cs, size_t i_cs, size_t i_dsz,
+                         float clamp_scale,
+                         const float* __restrict__ had_w2_signs,
+                         cudaTextureObject_t tex16) {
+    const int row_base = blockIdx.x * 128;
+    if (row_base >= I) return;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    if (grp.count <= 0) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ float s_rel[8][128];
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const size_t rb   = (size_t)(L >> 7) * BLK_BYTES;
+
+    auto store_row = [&](int s_idx, int task) {
+        uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+        const int qblk0 = row_base >> 5;
+        if constexpr (HadW2) {
+            float v[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = s_rel[s_idx][(k << 5) + lane];
+            if (had_w2_signs != nullptr) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+                }
+            }
+            tq_fwht128_warp(v, lane);
+            tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                tq_store_q8_block_32(s_rel[s_idx][(k << 5) + lane], qblk0 + k, lane, dst, I, i_dsz);
+            }
+        }
+    };
+
+    if (grp.count == 1) {
+        const int tok = (group_tok_ids != nullptr) ? __ldg(group_tok_ids + grp.tok_offset) : grp.tok_offset;
+        const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+        #pragma unroll 1
+        for (int ri = 0; ri < 8; ++ri) {
+            const int lr0 = ri * 16 + warp_id * 4;
+            const uint8_t* wr[4];
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) wr[r] = grp.w1_packed + (size_t)(row_base + lr0 + r) * rb;
+            warp_dot_tq_tex<KB, 4, 3>(wr, L, s_lut, tex16, xc, lane, acc);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float s = tq_warp_sum(acc[r]);
+                if (lane == 0) s_rel[0][lr0 + r] = tq_clamped_relu2(s, clamp_scale);
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) store_row(0, grp.tok_offset);
+    } else if (grp.count <= 4) {
+        const int cnt = grp.count;
+        int ids[4] = {0, 0, 0, 0};
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                ids[t] = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + t)
+                    : (grp.tok_offset + t);
+            }
+        }
+        #pragma unroll 1
+        for (int ri = 0; ri < 8; ++ri) {
+            const int lr0 = ri * 16 + warp_id * 4;
+            const uint8_t* wr[4];
+            float acc[4][4] = {};
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) wr[r] = grp.w1_packed + (size_t)(row_base + lr0 + r) * rb;
+            warp_dot_tq_mt_tex<KB, 4, TexN>(wr, L, s_lut, tex16, latent_img, l_cs, ids, cnt, lane, acc);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) {
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const float s = tq_warp_sum(acc[r][t]);
+                        if (lane == 0) s_rel[t][lr0 + r] = tq_clamped_relu2(s, clamp_scale);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_id < cnt) store_row(warp_id, grp.tok_offset + warp_id);
+    } else {
+        const int cnt = grp.count;  // <= 8
+        int ids[8] = {};
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+                ids[t] = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + t)
+                    : (grp.tok_offset + t);
+            }
+        }
+        #pragma unroll 1
+        for (int ri = 0; ri < 16; ++ri) {
+            const int lr0 = ri * 8 + warp_id * 2;
+            const uint8_t* wr[2] = {
+                grp.w1_packed + (size_t)(row_base + lr0) * rb,
+                grp.w1_packed + (size_t)(row_base + lr0 + 1) * rb
+            };
+            float acc[2][8] = {};
+            warp_dot_tq_mt8_tex<KB, 2, TexN>(wr, L, s_lut, tex16, latent_img, l_cs, ids, cnt, lane, acc);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const float s = tq_warp_sum(acc[r][t]);
+                        if (lane == 0) s_rel[t][lr0 + r] = tq_clamped_relu2(s, clamp_scale);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int t = warp_id; t < cnt; t += 4) {
+            store_row(t, grp.tok_offset + t);
+        }
+    }
+}
+
+// Multi-token (1..16 tokens/group) W1 grouped texture kernel for n_tokens in 5..16.
+// Dispatches per-group by grp.count: 1-tok -> warp_dot_tq_tex<R=4,TexN=3>, 2..4 -> warp_dot_tq_mt_tex<R=4,TexN>,
+// 5..16 -> 8-token tiled warp_dot_tq_mt8_tex<R=2,TexN> (1 decode per 8 tokens, 16 accumulator regs/thread).
+template <int KB, int TexN>
+__global__ void __launch_bounds__(128, 4)
+k_tq_moe_w2_grouped_tex16(const uint8_t* __restrict__ inter_act_img,
+                          const GpuExpertGroup* __restrict__ groups,
+                          int n_groups,
+                          const int32_t* __restrict__ group_tok_ids,
+                          const float* __restrict__ group_weights,
+                          float* __restrict__ latent_accum,
+                          int L, int I,
+                          size_t i_cs,
+                          cudaTextureObject_t tex16) {
+    const int block_row0 = blockIdx.x * 16;
+    if (block_row0 >= L) return;
+    if (gridDim.y == (unsigned)n_groups && groups[blockIdx.y].count <= 0) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = block_row0 + warp_id * 4;
+    if (row0 >= L) return;
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const size_t rb = (size_t)(I >> 7) * BLK_BYTES;
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+        if (grp.count <= 0) continue;
+
+        if (grp.count == 1) {
+            const uint8_t* wr[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int rr = row0 + r;
+                wr[r] = grp.w2_packed + (size_t)((rr < L) ? rr : (L - 1)) * rb;
+            }
+            const int idx = grp.tok_offset;
+            const int tok = __ldg(group_tok_ids + idx);
+            const float wt = __ldg(group_weights + idx);
+            const uint8_t* xb = inter_act_img + (size_t)idx * i_cs;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            warp_dot_tq_tex<KB, 4, 3>(wr, I, s_lut, tex16, xb, lane, acc);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float s = tq_warp_sum(acc[r]);
+                if (lane == 0 && (row0 + r) < L) {
+                    atomicAdd(&latent_accum[(int64_t)tok * L + row0 + r], wt * s);
+                }
+            }
+        } else if (grp.count <= 4) {
+            const uint8_t* wr[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int rr = row0 + r;
+                wr[r] = grp.w2_packed + (size_t)((rr < L) ? rr : (L - 1)) * rb;
+            }
+            const int cnt = grp.count;
+            int ids[4] = {0, 0, 0, 0};
+            int toks[4] = {0, 0, 0, 0};
+            float wts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) {
+                    ids[t]  = grp.tok_offset + t;
+                    toks[t] = __ldg(group_tok_ids + ids[t]);
+                    wts[t]  = __ldg(group_weights + ids[t]);
+                }
+            }
+            float acc[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) acc[r][t] = 0.0f;
+            }
+            warp_dot_tq_mt_tex<KB, 4, TexN>(wr, I, s_lut, tex16, inter_act_img, i_cs, ids, cnt, lane, acc);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) {
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const float s = tq_warp_sum(acc[r][t]);
+                        if (lane == 0 && (row0 + r) < L) {
+                            atomicAdd(&latent_accum[(int64_t)toks[t] * L + row0 + r], wts[t] * s);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int off = 0; off < grp.count; off += 8) {
+                const int cnt = (grp.count - off < 8) ? (grp.count - off) : 8;
+                int ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                int toks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                float wts[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < cnt) {
+                        ids[t]  = grp.tok_offset + off + t;
+                        toks[t] = __ldg(group_tok_ids + ids[t]);
+                        wts[t]  = __ldg(group_weights + ids[t]);
+                    }
+                }
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int r_base = row0 + sub * 2;
+                    if (r_base >= L) break;
+                    const uint8_t* wr[2];
+                    float acc[2][8];
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const int rr = r_base + r;
+                        wr[r] = grp.w2_packed + (size_t)((rr < L) ? rr : (L - 1)) * rb;
+                        #pragma unroll
+                        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+                    }
+                    warp_dot_tq_mt8_tex<KB, 2, TexN>(wr, I, s_lut, tex16, inter_act_img, i_cs, ids, cnt, lane, acc);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < cnt) {
+                            #pragma unroll
+                            for (int r = 0; r < 2; ++r) {
+                                const float s = tq_warp_sum(acc[r][t]);
+                                if (lane == 0 && (r_base + r) < L) {
+                                    atomicAdd(&latent_accum[(int64_t)toks[t] * L + r_base + r], wts[t] * s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 #endif  // !defined(STRATA_USE_HIP)
 
 template <int KB1, int KB2>
@@ -2152,7 +2433,7 @@ void nc_tq_experts_gpu_grouped_dp4a_impl(
         s_tq_fast_launches.fetch_add(1, std::memory_order_relaxed);
         const bool all_single = !dynamic_groups && (total_tasks == n_groups);
 #if !defined(STRATA_USE_HIP)
-        if (n_groups <= 65535 && (all_single || (n_tokens > 0 && n_tokens <= 4))) {
+        if (n_groups <= 65535 && (all_single || (n_tokens > 0 && n_tokens <= 16))) {
             // Precondition: the current CUDA device must be the device that owns stream.
             int dev_id = cur_dev;
             if (dev_id >= 0 || cudaGetDevice(&dev_id) == cudaSuccess) {
@@ -2176,11 +2457,16 @@ void nc_tq_experts_gpu_grouped_dp4a_impl(
                             k_tq_moe_w2_grouped_tex<KB2, 4, 3, true><<<g2, 128, 0, stream>>>(
                                 inter_act_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
                                 latent_dim, inter_dim, i_cs, tex16);
-                        } else {
+                        } else if (n_tokens <= 4) {
                             if (fast_w1) {
                                 k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, true><<<g1, 128, 0, stream>>>(
                                     w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
                                     latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs, tex16);
+                            } else if (KB1 == 8 && had_w2) {
+                                // measured on a 2080 Ti at 2 to 4 rows: 4 to 9% faster than the general kernel below
+                                k_tq_moe_w1_grouped_tex8<8, 2, true><<<g1, 128, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, d_had_w2_signs, tex16);
                             } else {
                                 k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, false><<<g1, 128, 0, stream>>>(
                                     w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
@@ -2188,6 +2474,31 @@ void nc_tq_experts_gpu_grouped_dp4a_impl(
                             }
                             k_tq_moe_w2_grouped_tex<KB2, 4, 2, false><<<g2, 128, 0, stream>>>(
                                 inter_act_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                                latent_dim, inter_dim, i_cs, tex16);
+                        } else {
+                            if constexpr (KB1 == 8) {
+                                if (n_tokens <= 8) {
+                                    if (had_w2) {
+                                        k_tq_moe_w1_grouped_tex8<8, 2, true><<<g1, 128, 0, stream>>>(
+                                            w1_lat_img, d_groups, w1_tok_ids, inter_act_scratch,
+                                            latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, d_had_w2_signs, tex16);
+                                    } else {
+                                        k_tq_moe_w1_grouped_tex8<8, 2, false><<<g1, 128, 0, stream>>>(
+                                            w1_lat_img, d_groups, w1_tok_ids, inter_act_scratch,
+                                            latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, d_had_w2_signs, tex16);
+                                    }
+                                } else {
+                                    k_tq_moe_w1_grouped_fast<KB1><<<g1, 256, 0, stream>>>(
+                                        w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                        latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+                                }
+                            } else {
+                                k_tq_moe_w1_grouped_fast<KB1><<<g1, 256, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+                            }
+                            k_tq_moe_w2_grouped_tex16<KB2, 2><<<g2, 128, 0, stream>>>(
+                                inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
                                 latent_dim, inter_dim, i_cs, tex16);
                         }
                         return;
@@ -2310,6 +2621,8 @@ void nc_tq_experts_gpu_grouped_impl(
                     cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
                     cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
                     cudaFuncSetAttribute(k_tq_moe_w2_grouped_tex<KB2, 4, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex8<8, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex8<8, 2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
                 };
                 // Mark attempted even if any attribute call failed so unsupported devices
                 // do not repeat failing cudaFuncSetAttribute calls on every dispatch.

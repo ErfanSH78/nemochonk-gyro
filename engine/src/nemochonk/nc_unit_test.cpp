@@ -2896,7 +2896,7 @@ static bool test_tq_tex_grouped_parity() {
                         }
                         off += sizes[g];
                     }
-                    run_case(L, I, q1, q2, 6, hg, ht, hw, 1, false, false, "mixed_5plus");
+                    run_case(L, I, q1, q2, 6, hg, ht, hw, 1, true, false, "mixed_5plus");
                 }
             }
         }
@@ -8219,7 +8219,8 @@ static bool test_moe_gpu_route() {
         opts.max_chunk = 64;
         opts.max_slots = 4;
         opts.quiet = true;
-        opts.expert_profile = "off";
+        // With every expert resident, the per-expert counts are kept only while a profile is recorded.
+        opts.expert_profile = mp + ".counters.eprof";
         opts.cpu_threads = 2;
         opts.promote_thresh = 1 << 30;
         opts.cuda_graph = false;
@@ -8240,6 +8241,7 @@ static bool test_moe_gpu_route() {
         if (expert_stream_env) es_guard = std::make_unique<ScopedEnvVar>("STRATA_NC_EXPERT_STREAM", expert_stream_env);
         NcEngine eng;
         NcEngineOpts opts = make_opts();
+        std::remove(opts.expert_profile.c_str());
         if (!eng.load(opts, res.err)) return res;
         if (delay_ms != 0) eng.debug_set_expert_stream_delay_ms(delay_ms);
 
@@ -11327,6 +11329,32 @@ static bool test_tq_scale128_invariant_and_imma() {
 }
 
 
+// dequant_q6_k_block against the format's definition, element by element, bit for bit.
+static bool test_q6_k_block_definition() {
+    std::mt19937 rng(6);
+    uint8_t b[210];
+    float out[256];
+    for (int n = 0; n < 2000; ++n) {
+        for (auto& x : b) x = (uint8_t)rng();
+        b[209] &= 0x7B;  // a finite scale
+        nc_dq::dequant_q6_k_block(b, out);
+        const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(b + 208));
+        for (int e = 0; e < 256; ++e) {
+            const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+            const uint8_t lo_byte = b[(h << 6) + l + ((s & 1) << 5)];
+            const int lo = (s < 2) ? (lo_byte & 0x0F) : (lo_byte >> 4);
+            const int q = (lo | (((b[128 + (h << 5) + l] >> (2 * s)) & 3) << 4)) - 32;
+            const float want = d * (float)(int8_t)b[192 + (h << 3) + (l >> 4) + 2 * s] * (float)q;
+            if (std::memcmp(&want, &out[e], 4) != 0) {
+                std::fprintf(stderr, "FAIL (q6_k_block): element %d: %g, expected %g\n", e, out[e], want);
+                return false;
+            }
+        }
+    }
+    std::printf("[nc_unit_test] PASS: Q6_K block unpacking\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string gyro_expert_path;
@@ -11359,6 +11387,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
+    ok &= test_q6_k_block_definition();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

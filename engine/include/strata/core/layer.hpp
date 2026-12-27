@@ -225,6 +225,20 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// KVarN target KV cache (adapted from Anbeeld/beellama.cpp, MIT license, and the KVarN paper):
+    /// 128-token x 128-dim Hadamard + Sinkhorn variance-normalized quantized tiles with exact FP16 sink (group 0)
+    /// and 3-slot rollback-safe FP16 tail stage. Parameterized on k_bits/v_bits (kvarn5: 5/5, kvarn65: 6/5, kvarn56: 5/6).
+    bool kv_kvarn = false;
+    int kv_kvarn_k_bits = 5;
+    int kv_kvarn_v_bits = 5;
+    uint8_t* k_kvarn = nullptr;
+    uint8_t* v_kvarn = nullptr;
+    uint16_t* kvarn_tok_meta = nullptr;                    ///< streamed per-token {K.other, 0, V.scale, V.zp}
+    uint16_t* kvarn_grp_meta = nullptr;                    ///< always-resident per-group {K.scale, K.zp, V.other}
+    uint16_t* k_kvarn_stage = nullptr;
+    uint16_t* v_kvarn_stage = nullptr;
+    int32_t* kvarn_meta = nullptr;                         ///< [4] device ints: [0]=stage_group, [1..3]=slot_group
+    strata::kernels::KvarnAttnPool* kvarn_desc = nullptr;  ///< device descriptor pointed to by QsaAttnPools::kvarn
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
     bool kv_rot = false;
@@ -372,8 +386,50 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// KVarN (`--kv kvarn5|kvarn65|kvarn56`): rotated Sinkhorn-normalized 5/6-bit K and V with exact FP16 sink/tail.
+void qsa_set_kv_kvarn(bool enabled, int k_bits = 5, int v_bits = 5);
+bool qsa_kv_kvarn();
+int qsa_kv_kvarn_k_bits();
+int qsa_kv_kvarn_v_bits();
+/// Rewind KVarN tail stage slots to any token boundary (keeping exact open-group stage or unsealing evicted groups).
+void qsa_kv_kvarn_rewind(const QsaState& st, int64_t upto_cells, void* stream = nullptr);
+/// Whether a prompt/slot checkpoint at token length `L` is accepted (KVarN supports any L >= 1 via smart rewind).
+inline bool qsa_kv_checkpoint_allowed(int64_t L) { return L >= 1; }
+/// Effective turn checkpoint boundary past `from` (unchanged for all formats including KVarN; no 128-token rounding).
+inline int64_t qsa_kv_turn_checkpoint_pos(int64_t turn_at, int64_t from) { return turn_at > from ? turn_at : -1; }
+/// Locate the turn-checkpoint position in `ids[0..n)` strictly past `from` (the last `turn_token`, backing up past
+/// a trailing `tail_role_token` turn per #458). Shared by generate.cpp (prompt & slot-read paths) and unit tests.
+template <typename Id>
+inline int64_t qsa_find_turn_checkpoint(const Id* ids, int64_t n, int64_t from,
+                                        int64_t turn_token, int64_t tail_role_token = -1) {
+    if (ids == nullptr || n <= 0 || turn_token < 0) return -1;
+    int64_t turn_at = -1;
+    for (int64_t i = n - 1; i > from; --i)
+        if ((int64_t) ids[i] == turn_token) { turn_at = i; break; }
+    if (turn_at > 0 && tail_role_token >= 0)
+        for (int64_t i = turn_at - 1; i > from; --i)
+            if ((int64_t) ids[i] == turn_token) {
+                if ((int64_t) ids[i + 1] == tail_role_token) turn_at = i;
+                break;
+            }
+    turn_at = qsa_kv_turn_checkpoint_pos(turn_at, from);
+    return (turn_at > 0 && qsa_kv_checkpoint_allowed(turn_at)) ? turn_at : -1;
+}
+inline strata::kernels::KvarnBlockPtrs qsa_kvarn_vram(const QsaState& st) {
+    return strata::kernels::KvarnBlockPtrs{st.k_kvarn, st.v_kvarn, st.kvarn_tok_meta};
+}
+inline strata::kernels::KvHostPools qsa_kvarn_vram_hostpools(const QsaState& st) {
+    strata::kernels::KvHostPools p;
+    p.k_kvarn = st.k_kvarn;
+    p.v_kvarn = st.v_kvarn;
+    p.kvarn_tok_meta = st.kvarn_tok_meta;
+    p.kvarn_k_bits = (uint8_t) st.kv_kvarn_k_bits;
+    p.kvarn_v_bits = (uint8_t) st.kv_kvarn_v_bits;
+    return p;
+}
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid / kKvKvarn).
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_kvarn) return strata::kernels::kKvKvarn;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

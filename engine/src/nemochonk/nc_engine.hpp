@@ -8,6 +8,7 @@
 #include "nc_safetensors.hpp"
 #include "nc_sampling.hpp"
 #include "nc_slot_router.hpp"
+#include "nc_chat_store.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -35,6 +36,16 @@ void nc_kquant_linear_multi_t1(int n_entries,
                                const int* ns,
                                const uint8_t* act_img,
                                int K, cudaStream_t stream);
+// Multi-projection K-quant GEMV for M = 2..4 (Q4_K / Q6_K; returns false if unavailable so caller falls back).
+bool nc_kquant_multi_m24_qtype_ok(NcQuantType qt) noexcept;
+uint64_t nc_kquant_multi_m24_launches() noexcept;  // tests: how often the shared launch below ran
+bool nc_kquant_linear_multi_m24(int n_entries,
+                                const NcQuantType* qtypes,
+                                const uint8_t* const* ws,
+                                __nv_bfloat16* const* cs,
+                                const int* ns,
+                                const uint8_t* act_img,
+                                int M, int K, cudaStream_t stream);
 
 // Fused wide-stream write + next wide-stream read + RMSNorm (bit-identical to nc_wide_write + nc_wide_read_rmsnorm).
 void nc_wide_write_read_rmsnorm(float* streams,
@@ -81,6 +92,8 @@ struct NcEngineOpts {
     std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
+    std::string draft_kind;             // --draft mtp|dflash2 (empty = legacy --mtp flag)
+    std::string draft_model_path;       // --draft-model FILE (pack for --draft dflash2)
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay coalesced decode / verify
@@ -88,7 +101,7 @@ struct NcEngineOpts {
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     std::string mtp_draft_vocab_path;   // --mtp-draft-vocab FILE: optional int32 LE shortlist for MTP draft head
-    float mtp_draft_p_min = 0.0f;       // --mtp-draft-p-min P: stop drafting when draft softmax prob < P (0 = off)
+    float mtp_draft_p_min = 0.0f;       // --spec-min-p P: stop drafting when draft softmax prob < P (0 = off)
     int mtp_draft_n_min = 0;            // --mtp-draft-n-min N: minimum draft tokens kept before p-min cutoff applies
     float mtp_draft_temp = 0.0f;        // --mtp-draft-temp T: opt-in draft sampling temperature (0 = argmax drafts)
     int mtp_draft_top_k = 0;            // --mtp-draft-top-k K: opt-in draft sampling top-k (0 = off)
@@ -121,6 +134,8 @@ struct NcEngineOpts {
     NcIdxKvType idx_kv_type = NcIdxKvType::BF16; // --kv-idx: DSA indexer K cache format (bf16 | q8 | kvarn5)
     std::vector<NcKvType> kv_type_layers;        // --kv-layers CSV: optional per-DSA-layer K/V override (MTP last)
     std::vector<NcIdxKvType> idx_kv_type_layers; // --kv-idx-layers CSV: optional per-DSA-layer indexer K override (MTP last)
+    int max_checkpoints = 10;           // --prompt-cache N: max saved prefix checkpoints per slot (min 4)
+    int checkpoint_every = 28672;       // --prompt-cache-every N: periodic prefill checkpoint interval (0 = off, rounded up to 128)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -147,6 +162,10 @@ struct NcStats {
     uint64_t cuda_graph_captures = 0;
     uint64_t cuda_graph_replays = 0;
     uint64_t cuda_graph_failures = 0;  // segments that could not be captured and run without a graph
+    uint64_t duo_steps = 0;
+    uint64_t duo_mirrored_dsa_blocks = 0;
+    uint64_t head_share_redos = 0;  // chats whose candidates were filtered again with the maximum of both parts
+    uint64_t head_share_steps = 0;  // several chats: steps whose output head ran on both cards
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = pcie_cold_experts = lru_promotions = inline_promotions = 0;
@@ -158,6 +177,9 @@ struct NcStats {
         cuda_graph_captures = 0;
         cuda_graph_replays = 0;
         cuda_graph_failures = 0;
+        duo_steps = 0;
+        duo_mirrored_dsa_blocks = 0;
+        head_share_steps = head_share_redos = 0;
     }
 };
 
@@ -310,6 +332,13 @@ inline int nc_max_verify_drafts(int requested, int max_chunk) {
     return std::max(0, std::min(requested, max_chunk - 1));
 }
 
+// One picture embedding sub-range inside a mixed text+picture NcBatchItem.
+struct NcBatchEmbSpan {
+    int row_off = 0;                      // row offset inside the item [0, count)
+    int count = 0;                        // > 0 rows
+    const uint16_t* emb_bf16 = nullptr;   // [count * config().dim]
+};
+
 // One slot's contribution to a batched forward pass (decode token, MTP verify window, or interleaved prefill chunk).
 struct NcBatchItem {
     int slot = 0;
@@ -322,6 +351,23 @@ struct NcBatchItem {
     float sample_temp = 0.0f;             // >0 with sample_min_p in (0,1) enables GPU candidate filter in pipeline
     float sample_min_p = 0.0f;
     std::vector<std::pair<float, int>>* out_filtered_cands = nullptr; // populated on GPU-filter hit; empty -> use out_last_logits
+    float sample_top_p = 1.0f;            // used when out_sampled_id != nullptr (matches forward_and_sample_slot)
+    int sample_top_k = 0;
+    uint64_t sample_rng_seed = 0;
+    int* out_sampled_id = nullptr;        // if non-null, sample last token identically to forward_and_sample_slot
+    const NcBatchEmbSpan* emb_spans = nullptr; // optional: picture embedding sub-ranges inside [0, count)
+    int num_emb_spans = 0;
+    int* out_row_greedy_ids = nullptr;                           // optional: [count] greedy IDs for all rows (pipeline multi-row)
+    std::vector<float>* out_row_logits = nullptr;                // optional: [count] full logits vectors for all rows
+    std::vector<std::pair<float, int>>* out_row_cands = nullptr; // optional: [count] filtered candidate vectors for all rows
+};
+
+// One slot's post-sampling commit & optional draft request for pipeline_commit_and_draft().
+struct NcPipeCommitItem {
+    int slot = 0;
+    int accepted = 0;       // accepted draft tokens (0..sent-1); committed rows = accepted + 1
+    int last_token = 0;     // anchor token for the next draft (ignored when !want_draft)
+    bool want_draft = false;
 };
 
 // One slot's inputs/outputs for a batched MTP / prompt-lookup speculative step.
@@ -359,7 +405,7 @@ public:
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
-    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err, bool need_logits = true);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -421,8 +467,28 @@ public:
     std::vector<std::vector<int>> slot_checkpoint_tokens(int slot) const;
     void reset_slot(int slot);
     bool save_prefix_checkpoint_slot(int slot);
-    int reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, std::string& err, bool need_logits = true);
     bool rewind_slot(int slot, int target_pos, std::string& err);
+
+    // ---- Chat store export/import API ----
+    std::string chat_model_fingerprint() const;
+    int slot_mtp_pos(int slot) const;
+    std::vector<int> slot_mtp_tokens(int slot) const;
+    int slot_saved_trunk_rows(int slot) const;
+    int slot_saved_mtp_rows(int slot) const;
+    std::vector<NcSlotSegRef> slot_saved_trunk_segs(int slot) const;
+    std::vector<NcSlotSegRef> slot_saved_mtp_segs(int slot) const;
+    uint64_t slot_chat_id(int slot) const;
+    void set_slot_store_binding(int slot, uint64_t chat_id,
+                                int saved_trunk_rows, const std::vector<NcSlotSegRef>& trunk_segs,
+                                int saved_mtp_rows, const std::vector<NcSlotSegRef>& mtp_segs);
+    void mark_slot_checkpoint_part_id(int slot, int pos, uint64_t part_id);
+    bool export_slot_segment(int slot, bool is_mtp, int row_begin, int row_end,
+                             NcKvSegmentData& out, std::string& err);
+    bool export_slot_tail(int slot, int trunk_tail_begin, int mtp_tail_begin,
+                          NcKvTailData& out, std::string& err);
+    bool export_slot_checkpoints(int slot, std::vector<NcExportedCheckpoint>& out, std::string& err);
+    bool import_slot_state(int slot, const NcSlotRestorePlan& plan, std::string& err);
 
     bool forward_tokens_slot(int slot, const int* token_ids, int T,
                              bool need_full_logits,
@@ -461,20 +527,57 @@ public:
     uint64_t pipeline_prefill_overlap_ticks() const;
     void pipeline_note_fallback_once(const char* reason);
     void pipeline_inject_stage_error_once(int stage);  // test hook: fail stage 0 or 1 after running blocks
+    void pipeline_inject_late_error_once(int stage);   // test hook: fail retire of stage 0 or 1
 
     // Stage 0 (GPU0, blocks 0..split-1 + handoff to GPU1) for 1-token plain decode items into handoff buffer `buf` (0 or 1).
     // Validates, pins lazy host KV, stages embeddings on the caller thread, then launches Stage 0 on stage0 worker.
-    bool pipeline_launch_stage0(const std::vector<NcBatchItem>& items, int buf, std::string& err);
+    bool pipeline_launch_stage0(const std::vector<NcBatchItem>& items, int buf, std::string& err, bool want_taps = true);
 
     // Stage 1 (GPU1, blocks split..N-1 + readout + lm_head + async D2H) for `items` previously run through Stage 0 into `buf`.
     // Launches Stage 1 on stage1 worker and returns immediately so caller can overlap CPU sampling of the prior group.
-    bool pipeline_launch_stage1(const std::vector<NcBatchItem>& items, int buf, std::string& err);
+    bool pipeline_launch_stage1(const std::vector<NcBatchItem>& items, int buf, std::string& err, bool expect_stage0 = false);
+    void pipeline_cancel_head_share();
 
     // Waits for any launched Stage 0 and/or Stage 1 workers, merges stats, and advances sl.cur_pos for a succeeded Stage 1.
     void pipeline_wait_stages(bool& s0_ok, std::string& s0_err, bool& s1_ok, std::string& s1_err);
 
     // Waits for the async D2H of Stage 1 buffer `buf` and populates `items` outputs (out_last_logits / out_greedy_id).
     bool pipeline_collect_logits(const std::vector<NcBatchItem>& items, int buf, std::string& err);
+
+    // Pipelined DFlash2 drafting (--draft dflash2 with 2..8 chats, disabled by STRATA_NC_DF2_PIPE=0).
+    bool pipeline_dflash2_active() const;
+    int pipeline_dflash2_max_drafts() const;
+    double pipeline_stage_ms(int s) const;
+    // Roll back rejected drafts from Stage 1 buffer `buf` (GDP + KV rewind), then draft on card 0 for want_draft items.
+    // When defer_g1_rollback is true (or Stage 1 is in flight), card 1's rollback is queued onto card 1's stream
+    // after Stage 1 finishes in pipeline_wait_stages().
+    // out_drafts / out_probs are sized to commits.size() * 3 (stride 3 per commit item).
+    bool pipeline_commit_and_draft(const std::vector<NcPipeCommitItem>& commits, int buf,
+                                   std::vector<int32_t>& out_drafts, std::vector<float>& out_probs,
+                                   double* out_draft_ms, std::string& err,
+                                   bool defer_g1_rollback = false);
+    // Test hook: enable pipeline multi-row drafting with a deterministic stub drafter callback.
+    using PipeDraftStubFn = std::function<void(int slot, int64_t pos0, int n_new, int anchor,
+                                               int max_drafts, int32_t* drafts, float* probs)>;
+    bool debug_enable_pipe_draft_stub(int max_drafts, PipeDraftStubFn fn, std::string& err);
+    bool debug_enable_duo_draft_stub(int max_drafts, PipeDraftStubFn fn, std::string& err);
+    bool debug_enable_single_taps(const std::vector<int>& tap_blocks, std::string& err);
+    bool debug_read_single_taps(int n_rows, std::vector<float>& out, std::string& err) const;
+
+    // ---- Two-card single-chat duo mode (auto on sm_75..79 or STRATA_NC_DUO=0|1) ----
+    bool duo_active() const;
+    bool dflash2_active() const;
+    void debug_duo_inject_lost_partner_once();
+    bool debug_duo_slot_gdp_on_helper(int slot) const;
+    bool debug_ckpt_ring_ready() const;  // save points go through the background copy
+    void debug_drop_ckpt_ring();         // save points are copied directly from here on (reference for tests)
+    int  debug_duo_mirrored_dsa_count() const;
+    int  debug_duo_hot_copy_count(int gpu_slot = -1) const;
+    bool debug_duo_set_hot_copies(const std::vector<std::vector<int>>& block_experts, std::string& err);
+    bool debug_duo_corrupt_hot_copy(int block_idx, int expert_id, int mode, std::string& err);
+    void debug_count_experts();  // counts expert use again although all of them are on the cards
+    bool debug_duo_reinit(std::string& err);
+    bool debug_moe_gate_is_bf16(int block_idx) const;
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
@@ -495,6 +598,7 @@ public:
     int  debug_cold_ring_capacity_experts() const;
     bool debug_quantize_output_head_q8_0(std::string& err);
     bool debug_quantize_all_q8_0(std::string& err);
+    bool debug_quantize_q4k_tq2t(bool force_f32_router, bool disable_multi_m24, std::string& err);
     bool debug_evict_moe_expert(int block_idx, int expert_id, std::string& err);
     bool debug_moe_layer_counters(int block_idx,
                                   std::vector<uint64_t>* profile_hits,
@@ -530,12 +634,70 @@ private:
                                  float sample_temp = 0.0f,
                                  float sample_min_p = 0.0f,
                                  std::vector<std::pair<float, int>>* out_filtered_cands = nullptr);
+    struct PipeTapSpec {
+        float* dst = nullptr;
+        const int* tap_blocks = nullptr;
+        int n_block_taps = 0;
+        int tap_offset = 0;     // first tap index written by this stage
+        int n_taps_stride = 0;  // total taps per row in `dst`
+    };
     bool run_stage_blocks(int gi, float* d_streams_buf,
                           const std::vector<int>& slot_ids,
                           const std::vector<int>& row_offs,
                           const std::vector<int>& row_cnts,
                           int T_total, NcStats& stage_stats, std::string& err,
-                          const std::vector<int>* pos_override = nullptr);
+                          const std::vector<int>* pos_override = nullptr,
+                          int hist_buf = -1,   // >= 0: keep the recurrent state after every row in this pipeline buffer's history
+                          const PipeTapSpec* tap_spec = nullptr);
+    bool init_duo_mode(std::string& err);
+    bool build_duo_owner_rb_descs(std::string& err);
+    void free_duo_owner_rb_descs();
+    bool init_duo_expert_copies(std::string& err);
+    bool install_duo_hot_copies(const std::vector<std::vector<int>>& chosen_by_block, std::string& err, bool log_summary);
+    bool duo_bring_gdp_home(int slot, std::string& err);
+    bool duo_discard_gdp_on_helper(int slot, std::string& err);
+    void invalidate_and_reset_slot(int s);
+    bool retire_pipe_stage0(int buf, std::string* err_out = nullptr);
+    bool retire_pipe_stage1(int buf, std::string* err_out = nullptr);
+    void retire_all_pipe_pending();
+    bool apply_pipe_rollback_gpu(int slot, int buf, int gi, int hist_row, int new_pos, std::string& err);
+    bool flush_pending_g1_rollbacks(std::string& err, bool sync_stream = false);
+    bool ensure_slot_g1_rollback_flushed(int slot, std::string& err);
+    bool init_head_share(std::string& err);
+    bool run_head_share(int buf, int V0);
+    bool merge_head_share(int buf, int fr, int V0, float temp, float min_p,
+                          std::vector<std::pair<float, int>>& out, bool& used, std::string& err);
+    struct DuoTapSpec {
+        float* landing = nullptr;
+        const int* tap_blocks = nullptr;
+        int n_block_taps = 0;
+        int n_taps = 0;
+        int row_offset = 0;
+    };
+    static constexpr int kDuoMaxT = 8;
+    struct DuoMultiReadout {
+        bool want_greedy = false;
+        bool want_filter = false;
+        float sample_temp = 0.0f;
+        float sample_min_p = 0.0f;
+        int32_t greedy_id[2][kDuoMaxT] = {};
+        float   greedy_val[2][kDuoMaxT] = {};
+        float   filt_max[2][kDuoMaxT] = {};
+        int32_t filt_cnt[2][kDuoMaxT] = {};
+    };
+    bool step_dflash2(NcMtpBatchSlot& item, std::string& err);
+    bool step_dflash2_single(NcMtpBatchSlot& item, std::string& err);
+    bool duo_step_ready(int slot);   // the next step of this chat may go through forward_duo_impl directly
+    bool forward_duo_impl(int slot, const int* token_ids, const uint16_t* emb_bf16, int T,
+                          bool need_full_logits,
+                          std::vector<float>* out_last_logits,
+                          int* out_greedy_id,
+                          std::string& err,
+                          float sample_temp,
+                          float sample_min_p,
+                          std::vector<std::pair<float, int>>* out_filtered_cands,
+                          const DuoTapSpec* tap_spec = nullptr,
+                          DuoMultiReadout* multi_ro = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -707,6 +869,47 @@ inline std::vector<int> nc_plan_moe_layer_slots(
         }
     }
     return slots;
+}
+
+
+// Duo split-head merge helpers (used by NcEngine duo readout and unit tests).
+inline int nc_duo_merge_greedy(int V0, int id0, float val0, int id1, float val1) noexcept {
+    return (val1 > val0) ? (V0 + id1) : id0;
+}
+
+// Merge GPU-filtered candidates from two vocab halves [0, V0) and [V0, V0 + V1).
+// When one half overflowed (cnt > max_cands) and its local max could still clear the global cutoff,
+// invokes `redo_half(half_idx, global_max, out_cnt, out_vals, out_ids, err)` to re-filter that half.
+// Sets `out_used_filter = true` and populates `out_cands` on success; sets `out_used_filter = false`
+// when either half still overflows or sees NaN/Inf (caller falls back to copying full logits).
+bool nc_duo_merge_filter_halves(
+    int V0, float temp, float min_p, int max_cands,
+    float max0, int cnt0, std::vector<float>& val0, std::vector<int32_t>& id0,
+    float max1, int cnt1, std::vector<float>& val1, std::vector<int32_t>& id1,
+    const std::function<bool(int half_idx, float global_max, int& out_cnt,
+                             std::vector<float>& out_vals, std::vector<int32_t>& out_ids,
+                             std::string& err)>& redo_half,
+    std::vector<std::pair<float, int>>& out_cands,
+    bool& out_used_filter,
+    std::string& err);
+
+// How much longer card 1 worked than card 0 in one tick, without card 0's wait for the hidden states.
+// s0/g1: blocks of card 0, blocks + head of card 1; h0/h1: head part of each card. Card 0 gets no more rows
+// once its head part takes as long as card 1's, or the results would wait for card 0.
+// host_ms: from the logits' arrival to card 0's next work. Card 0 has nothing to do in it, so card 1 gets that much more of the head.
+inline double nc_head_share_late1_ms(double s0_ms, double h0_ms, double g1_ms, double h1_ms, double host_ms = 0.0) {
+    return std::min(g1_ms - (s0_ms + h0_ms + host_ms), h1_ms - h0_ms);
+}
+
+// Moves card 0's row count V0 up when card 1 works longer, down when card 0 does.
+inline void nc_head_share_update_rows(double late1_ms, int rows_min, int rows_max, int step,
+                                      double& ema_late1_us, int& rows) {
+    const double late1_us = late1_ms * 1000.0;
+    ema_late1_us = 0.75 * ema_late1_us + 0.25 * late1_us;
+    if (std::fabs(ema_late1_us) > 120.0) {
+        rows = std::clamp(rows + (ema_late1_us > 0.0 ? step : -step), rows_min, rows_max);
+        ema_late1_us = 0.0;
+    }
 }
 
 }  // namespace strata::nemochonk

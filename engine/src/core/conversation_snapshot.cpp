@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -29,6 +30,31 @@ struct Layout {
     size_t data, scales, pooled, value_data, value_scales;
 };
 
+struct KvarnPart3Spans {
+    std::array<void*, 4> ptrs{};
+    std::array<size_t, 4> bytes{};
+    size_t total = 0;
+};
+
+// KVarN part 3 packs the four device-resident metadata/stage regions in fixed order:
+//   [0] kvarn_grp_meta (for groups 0 .. ceil(upto/128)-1)
+//   [1] k_kvarn_stage  (sink slot 0 + 3 tail slots, exact FP16)
+//   [2] v_kvarn_stage  (sink slot 0 + 3 tail slots, exact FP16)
+//   [3] kvarn_meta[4]  (stage_group + 3 tail slot group tags)
+KvarnPart3Spans kvarn_part3(const QsaState& st, const ModelGeometry& g, int64_t upto) {
+    KvarnPart3Spans sp{};
+    if (upto <= 0) return sp;
+    auto s = strata::kernels::qsa_real_shapes();
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    sp.ptrs = {st.kvarn_grp_meta, st.k_kvarn_stage, st.v_kvarn_stage, st.kvarn_meta};
+    const size_t stg_bytes = (size_t) strata::kernels::kv_kvarn_stage_elems(s) * sizeof(uint16_t);
+    sp.bytes = {(size_t) strata::kernels::kv_kvarn_grp_meta_bytes(s, upto), stg_bytes, stg_bytes,
+                (size_t) strata::kernels::KVARN_META_INTS * sizeof(int32_t)};
+    sp.total = sp.bytes[0] + sp.bytes[1] + sp.bytes[2] + sp.bytes[3];
+    return sp;
+}
+
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
     if (upto < 0 || upto > st.max_cells || upto > std::numeric_limits<int64_t>::max() - (page - 1)) {
@@ -40,11 +66,45 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+    auto s = strata::kernels::qsa_real_shapes();
+    if (st.kv_kvarn) {
+        if (st.kv_mode == 2 || st.kv_q4 || st.kv_int8 || st.kv_hybrid) {
+            error = "conversation snapshot: KVarN cannot be a ring and needs distinct format flags";
+            return false;
+        }
+        if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
+            (g.head_dim % strata::kernels::KVARN_RECORD_DIM) != 0 ||
+            (st.kv_kvarn_k_bits < 4 || st.kv_kvarn_k_bits > 6) ||
+            (st.kv_kvarn_v_bits < 4 || st.kv_kvarn_v_bits > 6)) {
+            error = "conversation snapshot: invalid KVarN geometry or bit-width";
+            return false;
+        }
+        s.n_head_kv = g.n_head_kv;
+        s.head_dim = g.head_dim;
+        const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+        const uint64_t n_blocks = (uint64_t) (cells / s.page_size);
+        const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+        // Format 4 = kvarn5 (5/5); non-5 widths pack into upper bits (kvarn65 = 4 | (6 << 6) = 388,
+        // kvarn56 = 4 | (6 << 10) = 6148) so incompatible K/V bit-widths are refused on restore and session file load.
+        const int k_code = st.kv_kvarn_k_bits == 5 ? 0 : st.kv_kvarn_k_bits;
+        const int v_code = st.kv_kvarn_v_bits == 5 ? 0 : st.kv_kvarn_v_bits;
+        const int fmt = 4 | (k_code << 6) | (v_code << 10);
+        l = {fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+        using conversation_detail::product;
+        if (!product(l.data, {n_blocks, strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_k_bits)}) ||
+            !product(l.value_data, {n_blocks, strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_v_bits)}) ||
+            !product(l.scales, {n_blocks, strata::kernels::kv_kvarn_block_tok_meta_bytes(s)}) ||
+            !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: KVarN byte count overflow";
+            return false;
+        }
+        l.value_scales = kvarn_part3(st, g, upto).total;
+        return true;
+    }
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
     }
-    const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
         (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
@@ -92,6 +152,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_kvarn)
+        return {host ? st.host.k_kvarn : st.k_kvarn, host ? st.host.v_kvarn : st.v_kvarn,
+                host ? st.host.kvarn_tok_meta : st.kvarn_tok_meta, nullptr, st.idx_pooled};
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
@@ -110,6 +173,14 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
+    }
+    if (st.kv_kvarn) {
+        if (!st.k_kvarn || !st.v_kvarn || !st.kvarn_tok_meta || !st.kvarn_grp_meta ||
+            !st.k_kvarn_stage || !st.v_kvarn_stage || !st.kvarn_meta || !st.kvarn_desc ||
+            (st.kv_mode != 0 && (!st.host.k_kvarn || !st.host.v_kvarn || !st.host.kvarn_tok_meta))) {
+            error = "conversation snapshot: incomplete KVarN state buffers";
+            return false;
+        }
     }
     if (st.kv_mode == 1) {
         const auto& m = st.map;
@@ -397,6 +468,17 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     }
     pool->run(chunks);
 }
+// Drain queued private-stream copies on any early error return so no async copy outlives a failed save/restore.
+struct PrivateStreamDrain {
+    bool queued = false;
+    void disarm() { queued = false; }
+    ~PrivateStreamDrain() {
+        if (!queued) return;
+        cudaStream_t priv = nullptr;
+        if (conversation_detail::private_stream(priv) == cudaSuccess && priv != nullptr)
+            (void) cudaStreamSynchronize(priv);
+    }
+};
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -432,7 +514,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
     }
-    const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    const int64_t whole_cells = st.kv_kvarn
+                                    ? (unchanged_tokens / strata::kernels::KVARN_GROUP) * strata::kernels::KVARN_GROUP
+                                    : (unchanged_tokens / l.page_size) * l.page_size;
     image.format = l.format;
     image.cells = l.cells;
     image.heads = g.n_head_kv;
@@ -463,16 +547,48 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return true;
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    image.dev_tag = (!st.kv_kvarn && park_async().slot != nullptr) ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
+        if (st.kv_kvarn && i == 3) {
+            const KvarnPart3Spans sp3 = kvarn_part3(st, g, upto);
+            dst[3]->resize_for_overwrite(sp3.total);
+            PrivateStreamDrain drain;
+            size_t off = 0;
+            for (size_t k = 0; k < sp3.ptrs.size(); ++k) {
+                if (sp3.bytes[k] == 0) continue;
+                const uint8_t* sptr = static_cast<const uint8_t*>(sp3.ptrs[k]);
+                if (!dst[3]->visit(off, sp3.bytes[k], [&](uint8_t* p, size_t n, size_t at) {
+                        drain.queued = true;
+                        const cudaError_t e = conversation_detail::copy_nonblocking(p, sptr + (at - off), n, true);
+                        if (e == cudaSuccess) return true;
+                        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                        return false;
+                    }))
+                    return false;
+                off += sp3.bytes[k];
+            }
+            if (sp3.total > 0) {
+                cudaStream_t priv = nullptr;
+                cudaError_t se = conversation_detail::private_stream(priv);
+                if (se == cudaSuccess) se = cudaStreamSynchronize(priv);
+                drain.disarm();
+                if (se != cudaSuccess) {
+                    error = std::string("conversation snapshot copy sync: ") + cudaGetErrorString(se);
+                    return false;
+                }
+            }
+            continue;
+        }
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
-                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+                                  : (st.kv_kvarn
+                                         ? (l.cells ? (sizes[i] / size_t(l.cells / l.page_size)) * size_t(whole_cells / l.page_size) : 0)
+                                         : (l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0));
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        if (fast_host && i < 4) {
+        if (fast_host && i < (st.kv_kvarn ? 3u : 4u)) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -494,7 +610,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             // the background thread; a part the slot cannot take is copied synchronously - never through the stage,
             // whose offsets launch would read from the slot
             ParkAsync& a = park_async();
-            if (a.slot != nullptr) {
+            if (!st.kv_kvarn && a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
                 const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
@@ -577,8 +693,17 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     for (size_t i = 0; i < src.size(); ++i)
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
-    for (size_t i = 0; i < src.size(); ++i)
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (st.kv_kvarn && i == 3) {
+            if (sizes[3] && (!st.kvarn_grp_meta || !st.k_kvarn_stage || !st.v_kvarn_stage || !st.kvarn_meta)) {
+                error = "conversation snapshot: missing target KVarN metadata/stage buffers";
+                return false;
+            }
+        } else if (sizes[i] && !dst[i]) {
+            error = "conversation snapshot: missing target state buffer";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -627,7 +752,8 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     const auto src = pools(from, true);
     const auto dst = pools(to, true);
     const std::array<size_t,4> sizes = {lr.data, lr.value_data, lr.scales, lr.value_scales};
-    for (size_t i = 0; i < sizes.size(); ++i)
+    const size_t n_pools = from.kv_kvarn ? 3 : 4;
+    for (size_t i = 0; i < n_pools; ++i)
         if (sizes[i] && (!src[i] || !dst[i])) return true;   // (a pool this format does not have in VRAM: the reset)
     auto put = [&](void* d, const void* f, size_t bytes) {
         const cudaError_t e = conversation_detail::copy_nonblocking(d, f, bytes, queued);
@@ -635,7 +761,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
         error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(e);
         return false;
     };
-    for (size_t i = 0; i < sizes.size(); ++i)
+    for (size_t i = 0; i < n_pools; ++i)
         if (sizes[i] && !put(dst[i], src[i], sizes[i])) return false;
     const size_t per_slot = (size_t) mf.n_slots * sizeof(int32_t);
     if (!put(mt.page_table, mf.page_table, (size_t) mf.n_blocks * sizeof(int32_t)) ||
@@ -688,6 +814,19 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
+        if (from.kv_kvarn && i == 3) {
+            const KvarnPart3Spans fsp = kvarn_part3(from, g, upto);
+            const KvarnPart3Spans tsp = kvarn_part3(to, g, upto);
+            for (size_t k = 0; k < fsp.ptrs.size(); ++k) {
+                if (!fsp.bytes[k]) continue;
+                const cudaError_t e = conversation_detail::copy_nonblocking(tsp.ptrs[k], fsp.ptrs[k], fsp.bytes[k], queued);
+                if (e != cudaSuccess) {
+                    error = std::string("conversation snapshot direct KVarN copy: ") + cudaGetErrorString(e);
+                    return false;
+                }
+            }
+            continue;
+        }
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -744,9 +883,38 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
+    auto restore_kvarn_part3 = [&]() -> bool {
+        const KvarnPart3Spans sp3 = kvarn_part3(st, g, upto);
+        PrivateStreamDrain drain;
+        size_t off3 = 0;
+        for (size_t k = 0; k < sp3.ptrs.size(); ++k) {
+            if (sp3.bytes[k] == 0) continue;
+            uint8_t* dptr = static_cast<uint8_t*>(sp3.ptrs[k]);
+            if (!src[3]->visit(off3, sp3.bytes[k], [&](const uint8_t* p, size_t n, size_t at) {
+                    drain.queued = true;
+                    const cudaError_t e = conversation_detail::copy_nonblocking(dptr + (at - off3), p, n, true);
+                    if (e == cudaSuccess) return true;
+                    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                    return false;
+                }))
+                return false;
+            off3 += sp3.bytes[k];
+        }
+        if (sp3.total > 0) {
+            cudaStream_t priv = nullptr;
+            cudaError_t se = conversation_detail::private_stream(priv);
+            if (se == cudaSuccess) se = cudaStreamSynchronize(priv);
+            drain.disarm();
+            if (se != cudaSuccess) {
+                error = std::string("conversation snapshot copy sync: ") + cudaGetErrorString(se);
+                return false;
+            }
+        }
+        return true;
+    };
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < (st.kv_kvarn ? 3u : 4u); ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
@@ -754,15 +922,21 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
+        if (st.kv_kvarn && !restore_kvarn_part3()) return false;
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (st.kv_kvarn && i == 3) {
+            if (!restore_kvarn_part3()) return false;
+            continue;
+        }
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -775,6 +949,79 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return false;
     }
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
+    if (st.kv_kvarn) {
+        if (upto == captured) return conversation_kv_restore(image, st, g, captured, index, error);
+        Layout l{};
+        if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+        const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+        const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+        for (size_t i = 0; i < 5; ++i)
+            if (i != 3 && sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
+        const auto dst = pools(st);
+        if (park_host_memcpy_on() && st.kv_mode != 0) {
+            std::vector<HostCopySpan> host_spans;
+            for (size_t i = 0; i < 3; ++i) {
+                if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                        return true;
+                    })) return false;
+            }
+            parallel_host_memcpy(host_spans);
+        } else {
+            for (size_t i = 0; i < 3; ++i)
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                    })) return false;
+        }
+        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        cudaStream_t priv = nullptr;
+        cudaError_t pe = conversation_detail::private_stream(priv);
+        if (pe != cudaSuccess) {
+            error = std::string("conversation snapshot stream: ") + cudaGetErrorString(pe);
+            return false;
+        }
+        PrivateStreamDrain drain;
+        if (upto > 0) {
+            // Restore grp_meta[0..n_groups(upto)) plus all 4 exact FP16 stage slots and kvarn_meta[4],
+            // queued on `priv`, then run smart rewind on `priv` (keeps exact FP16 open group if present;
+            // unseals evicted non-128 group prefix from sealed blocks otherwise).
+            const KvarnPart3Spans sp_cap = kvarn_part3(st, g, captured);
+            const KvarnPart3Spans sp_pre = kvarn_part3(st, g, upto);
+            if (src[3]->size() != sp_cap.total || sp_pre.bytes[0] > sp_cap.bytes[0]) {
+                error = "conversation snapshot: invalid KVarN part-3 payload for prefix restore";
+                return false;
+            }
+            auto qcopy = [&](size_t off, size_t len, uint8_t* dptr) -> bool {
+                if (len == 0) return true;
+                return src[3]->visit(off, len, [&](const uint8_t* p, size_t n, size_t at) {
+                    drain.queued = true;
+                    const cudaError_t e = conversation_detail::copy_nonblocking(dptr + (at - off), p, n, true);
+                    if (e == cudaSuccess) return true;
+                    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                    return false;
+                });
+            };
+            const size_t off_ks = sp_cap.bytes[0];
+            const size_t off_vs = off_ks + sp_cap.bytes[1];
+            const size_t off_km = off_vs + sp_cap.bytes[2];
+            if (!qcopy(0, sp_pre.bytes[0], reinterpret_cast<uint8_t*>(st.kvarn_grp_meta)) ||
+                !qcopy(off_ks, sp_cap.bytes[1], reinterpret_cast<uint8_t*>(st.k_kvarn_stage)) ||
+                !qcopy(off_vs, sp_cap.bytes[2], reinterpret_cast<uint8_t*>(st.v_kvarn_stage)) ||
+                !qcopy(off_km, sp_cap.bytes[3], reinterpret_cast<uint8_t*>(st.kvarn_meta)))
+                return false;
+        }
+        qsa_kv_kvarn_rewind(st, upto, (void*) priv);
+        pe = cudaStreamSynchronize(priv);
+        drain.disarm();
+        if (pe != cudaSuccess) {
+            error = std::string("conversation snapshot KVarN rewind sync: ") + cudaGetErrorString(pe);
+            return false;
+        }
+        return refresh_residency(st, g, upto, error);
+    }
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -939,7 +1186,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
+        if (st.kv_kvarn || (index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
@@ -1092,9 +1339,28 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const auto src = pools(st);
     const auto sizes = s.sizes;
+    const bool is_kvarn = st.kv_kvarn;
+    const KvarnPart3Spans sp3 = is_kvarn ? kvarn_part3(st, g, upto) : KvarnPart3Spans{};
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, is_kvarn, sp3, why](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (is_kvarn && part == 3) {
+            uint8_t* out_p = static_cast<uint8_t*>(dst);
+            size_t cur = offset, rem = n, sub_off = 0;
+            for (size_t k = 0; k < sp3.ptrs.size() && rem > 0; ++k) {
+                const size_t sub_end = sub_off + sp3.bytes[k];
+                if (cur < sub_end) {
+                    const size_t take = std::min(rem, sub_end - cur);
+                    if (!transfer(out_p, static_cast<const uint8_t*>(sp3.ptrs[k]) + (cur - sub_off), take, *why))
+                        return false;
+                    out_p += take;
+                    cur += take;
+                    rem -= take;
+                }
+                sub_off = sub_end;
+            }
+            return rem == 0;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -1123,10 +1389,31 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
-    for (size_t i = 0; i < saved.size(); ++i)
+    const KvarnPart3Spans sp3 = st.kv_kvarn ? kvarn_part3(st, g, upto) : KvarnPart3Spans{};
+    for (size_t i = 0; i < saved.size(); ++i) {
+        if (st.kv_kvarn && i == 3) {
+            if (!saved[3]->visit(0, saved[3]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    size_t cur = at, rem = n, sub_off = 0;
+                    for (size_t k = 0; k < sp3.ptrs.size() && rem > 0; ++k) {
+                        const size_t sub_end = sub_off + sp3.bytes[k];
+                        if (cur < sub_end) {
+                            const size_t take = std::min(rem, sub_end - cur);
+                            if (!compare(static_cast<const uint8_t*>(sp3.ptrs[k]) + (cur - sub_off), p + (cur - at), take, true))
+                                return false;
+                            cur += take;
+                            rem -= take;
+                        }
+                        sub_off = sub_end;
+                    }
+                    return rem == 0;
+                }))
+                return false;
+            continue;
+        }
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
             })) return false;
+    }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;

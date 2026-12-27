@@ -2,6 +2,7 @@
 // waiting queue, picture placement/hashing/reuse, and single-flight LRU image cache.
 // Builds with g++ or MSVC in C++20 using only -I engine/src/nemochonk (no CUDA, no model file).
 
+#include "nc_chat_store.hpp"
 #include "nc_http_json.hpp"
 #include "nc_image_cache.hpp"
 #include "nc_slot_router.hpp"
@@ -15,13 +16,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace strata::nemochonk;
 
@@ -2211,6 +2221,1806 @@ bool test_41_think_limit_revisit_without_budget() {
     return true;
 }
 
+struct SeatsTempDirGuard {
+    std::string path;
+    ~SeatsTempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+std::string make_seats_temp_dir(const char* tag) {
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    static std::atomic<int> seq{0};
+    const int id = ++seq;
+    const auto p = std::filesystem::temp_directory_path() /
+                   (std::string("nc_seats_store_") + tag + "_" + std::to_string(pid) + "_" + std::to_string(id));
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+    std::filesystem::create_directories(p, ec);
+    return p.string();
+}
+
+std::vector<int> make_seq_tokens(int n, int seed) {
+    std::vector<int> t((size_t)n);
+    for (int i = 0; i < n; ++i) t[(size_t)i] = 100 + ((i * 17 + seed * 31) % 30000);
+    return t;
+}
+
+std::shared_ptr<NcKvSegmentData> make_fake_segment(bool is_mtp, int row_begin, int row_end, uint8_t tag) {
+    auto seg = std::make_shared<NcKvSegmentData>();
+    seg->is_mtp = is_mtp;
+    seg->row_begin = row_begin;
+    seg->row_end = row_end;
+    const size_t nrows = (size_t)(row_end - row_begin);
+    NcDsaLayerSegment lay;
+    lay.k_codes.assign(nrows * 16, tag);
+    lay.v_codes.assign(nrows * 16, (uint8_t)(tag ^ 0x5Au));
+    lay.idx_k.assign(nrows * 8, (uint8_t)(tag + 1u));
+    seg->layers.push_back(std::move(lay));
+    return seg;
+}
+
+std::shared_ptr<NcKvTailData> make_fake_tail(int tail_begin, int pos, uint8_t tag) {
+    auto tail = std::make_shared<NcKvTailData>();
+    tail->trunk_tail_begin = tail_begin;
+    tail->trunk_pos = pos;
+    tail->mtp_tail_begin = 0;
+    tail->mtp_pos = 0;
+    tail->has_mtp = false;
+    NcDsaLayerTail lay;
+    const size_t rem = (size_t)std::max(0, pos - tail_begin);
+    lay.k_rows.assign(rem * 16, tag);
+    lay.v_rows.assign(rem * 16, (uint8_t)(tag ^ 0x33u));
+    lay.idx_k.assign(rem * 8, (uint8_t)(tag + 2u));
+    lay.meta = {pos / 128, -1, -1, -1};
+    tail->dsa_layers.push_back(std::move(lay));
+    return tail;
+}
+
+NcExportedCheckpoint make_fake_ckpt(int pos, uint64_t seq, const std::vector<int>& tokens, uint8_t tag) {
+    NcExportedCheckpoint ck;
+    ck.part_id = 0;
+    ck.pos = pos;
+    ck.mtp_pos = 0;
+    ck.created_seq = seq;
+    auto d = std::make_shared<NcCheckpointData>();
+    d->pos = pos;
+    d->mtp_pos = 0;
+    d->tokens.assign(tokens.begin(), tokens.begin() + std::min<size_t>((size_t)pos, tokens.size()));
+    NcGdpLayerSnap g;
+    g.q_conv.assign(64, tag);
+    g.k_conv.assign(64, (uint8_t)(tag + 1u));
+    g.v_conv.assign(64, (uint8_t)(tag + 2u));
+    g.ssm.assign(256, (uint8_t)(tag + 3u));
+    d->gdp.push_back(std::move(g));
+    d->saved_last_h.assign(32, (uint16_t)(0x3C00u + tag));
+    ck.data = std::move(d);
+    return ck;
+}
+
+// Test 14: Checkpoint dropping rule and 128-row rounding.
+bool test_14_checkpoint_drop_rule() {
+    std::printf("[nc_seats_test] Test 14: Checkpoint dropping rule...\n");
+    if (nc_round_up_128(1) != 128 || nc_round_up_128(128) != 128 ||
+        nc_round_up_128(129) != 256 || nc_round_up_128(28672) != 28672) {
+        std::fprintf(stderr, "FAIL T14: nc_round_up_128 mismatch\n");
+        return false;
+    }
+
+    // Positions: [1000, 1500, 28672, 32000, 36000, 40000]
+    // Seqs:      [1,    2,    3,     4,     5,     6]
+    // Protected: first checkpoint_every multiple (28672, idx 2) and two newest (seqs 5 and 6 -> idx 4, 5).
+    // Candidates: idx 0 (hole 1500 - 0 = 1500), idx 1 (hole 28672 - 1000 = 27672), idx 3 (hole 36000 - 28672 = 7328).
+    // Smallest hole is idx 0.
+    const std::vector<int> pos1 = {1000, 1500, 28672, 32000, 36000, 40000};
+    const std::vector<uint64_t> seq1 = {1, 2, 3, 4, 5, 6};
+    const int drop1 = nc_select_checkpoint_to_drop(pos1, seq1, 28672);
+    if (drop1 != 0) {
+        std::fprintf(stderr, "FAIL T14: expected drop idx 0 (hole=1500), got %d\n", drop1);
+        return false;
+    }
+
+    // Now make idx 3 have the smallest hole (30000 - 28672 = 1328 vs idx 0 hole 10000 - 0 = 10000).
+    // idx 2 (28672) is protected as first multiple; idx 4 and idx 5 are protected as two newest.
+    const std::vector<int> pos2 = {5000, 10000, 28672, 29000, 30000, 40000};
+    const std::vector<uint64_t> seq2 = {1, 2, 3, 4, 5, 6};
+    const int drop2 = nc_select_checkpoint_to_drop(pos2, seq2, 28672);
+    if (drop2 != 3) {
+        std::fprintf(stderr, "FAIL T14: expected drop idx 3 (hole=1328), got %d\n", drop2);
+        return false;
+    }
+
+    // Verify first multiple is never dropped even if it has the smallest hole.
+    const std::vector<int> pos3 = {28000, 28672, 29000, 40000, 50000};
+    const std::vector<uint64_t> seq3 = {1, 2, 3, 4, 5};
+    const int drop3 = nc_select_checkpoint_to_drop(pos3, seq3, 28672);
+    if (drop3 == 1 || drop3 == 3 || drop3 == 4) {
+        std::fprintf(stderr, "FAIL T14: dropped protected checkpoint idx %d\n", drop3);
+        return false;
+    }
+    return true;
+}
+
+// Test 15: Only new rows written, shared system prompt stored once, branch after edit, 4096-token SSD rule.
+bool test_15_chat_store_incremental_sharing_and_branch() {
+    std::printf("[nc_seats_test] Test 15: Incremental segments, shared prefix, branch, 4096-token SSD rule...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t15")};
+
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_15";
+    cfg.ram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    cfg.ssd_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 4096;
+    cfg.min_seg_rows = 4096;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err) || !store.ssd_active()) {
+        std::fprintf(stderr, "FAIL T15: store init failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Save chat A at 5120 tokens with force_ssd=true (complete rows = 5120, >= 4096 -> written to SSD).
+    const std::vector<int> tok_a1 = make_seq_tokens(5120, 1);
+    NcChatSaveInput in1;
+    in1.cur_pos = 5120;
+    in1.tokens = tok_a1;
+    in1.new_trunk_seg = make_fake_segment(false, 0, 5120, 0x11);
+    in1.tail = make_fake_tail(5120, 5120, 0x11);
+    in1.checkpoints.push_back(make_fake_ckpt(5120, 1, tok_a1, 0x11));
+    in1.force_ssd = true;
+    const NcChatSaveResult r1 = store.save_chat(in1);
+    store.wait_for_writes();
+    if (!r1.saved || r1.trunk_segs.size() != 1 || r1.saved_trunk_rows != 5120) {
+        std::fprintf(stderr, "FAIL T15: initial save failed\n");
+        return false;
+    }
+    const uint64_t written_after_r1 = store.stats().total_ssd_written_bytes;
+    if (written_after_r1 == 0) {
+        std::fprintf(stderr, "FAIL T15: expected SSD bytes > 0 after first save\n");
+        return false;
+    }
+
+    // Advance chat A by 1024 tokens (< 4096 delta): force_ssd is refused, RAM-only updates without SSD write.
+    std::vector<int> tok_a2 = tok_a1;
+    auto extra1 = make_seq_tokens(1024, 2);
+    tok_a2.insert(tok_a2.end(), extra1.begin(), extra1.end());
+    if (store.would_save(tok_a2, /*force_ssd=*/true)) {
+        std::fprintf(stderr, "FAIL T15: would_save(force_ssd=true) should be false for <4096 delta\n");
+        return false;
+    }
+    std::vector<NcSlotSegRef> keep2;
+    int exp_from2 = 0;
+    store.plan_slot_export(r1.trunk_segs, 6144, keep2, exp_from2);
+    if (keep2.size() != 1 || exp_from2 != 5120) {
+        std::fprintf(stderr, "FAIL T15: plan_slot_export mismatch (keep=%zu from=%d)\n", keep2.size(), exp_from2);
+        return false;
+    }
+    NcChatSaveInput in2;
+    in2.parent_chat_id = r1.chat_id;
+    in2.cur_pos = 6144;
+    in2.tokens = tok_a2;
+    in2.reused_trunk_segs = keep2;
+    in2.new_trunk_seg = make_fake_segment(false, 5120, 6144, 0x22);
+    in2.tail = make_fake_tail(6144, 6144, 0x22);
+    in2.checkpoints.push_back(make_fake_ckpt(5120, 1, tok_a2, 0x11));
+    in2.checkpoints.back().part_id = r1.ckpt_part_ids[0].second;
+    in2.checkpoints.push_back(make_fake_ckpt(6144, 2, tok_a2, 0x22));
+    in2.force_ssd = false;
+    const NcChatSaveResult r2 = store.save_chat(in2);
+    store.wait_for_writes();
+    if (!r2.saved || store.stats().total_ssd_written_bytes != written_after_r1) {
+        std::fprintf(stderr, "FAIL T15: <4096 delta must not write to SSD (before=%llu after=%llu)\n",
+                     (unsigned long long)written_after_r1,
+                     (unsigned long long)store.stats().total_ssd_written_bytes);
+        return false;
+    }
+
+    // Advance chat A to 9728 tokens (delta from SSD-saved 5120 is 4608 >= 4096): only [5120, 9728) written.
+    std::vector<int> tok_a3 = tok_a1;
+    auto extra2 = make_seq_tokens(4608, 3);
+    tok_a3.insert(tok_a3.end(), extra2.begin(), extra2.end());
+    NcChatSaveInput in3;
+    in3.parent_chat_id = r1.chat_id;
+    in3.cur_pos = 9728;
+    in3.tokens = tok_a3;
+    in3.reused_trunk_segs = r1.trunk_segs;
+    auto seg_a3 = make_fake_segment(false, 5120, 9728, 0x33);
+    const size_t seg_a3_bytes = seg_a3->byte_size();
+    in3.new_trunk_seg = seg_a3;
+    in3.tail = make_fake_tail(9728, 9728, 0x33);
+    in3.checkpoints.push_back(make_fake_ckpt(5120, 1, tok_a3, 0x11));
+    in3.checkpoints.back().part_id = r1.ckpt_part_ids[0].second;
+    in3.checkpoints.push_back(make_fake_ckpt(9728, 3, tok_a3, 0x33));
+    in3.force_ssd = true;
+    const NcChatSaveResult r3 = store.save_chat(in3);
+    store.wait_for_writes();
+    const uint64_t delta_written_r3 = store.stats().total_ssd_written_bytes - written_after_r1;
+    if (!r3.saved || r3.trunk_segs.size() != 2 ||
+        r3.trunk_segs[0].part_id != r1.trunk_segs[0].part_id ||
+        delta_written_r3 == 0 || delta_written_r3 >= seg_a3_bytes + in1.new_trunk_seg->byte_size()) {
+        std::fprintf(stderr, "FAIL T15: incremental write re-wrote old segment or failed (delta=%llu)\n",
+                     (unsigned long long)delta_written_r3);
+        return false;
+    }
+
+    // Shared system prompt: chat B shares [0, 5120) with chat A and appends its own [5120, 9728).
+    std::vector<int> tok_b = tok_a1;
+    auto extra_b = make_seq_tokens(4608, 9);
+    tok_b.insert(tok_b.end(), extra_b.begin(), extra_b.end());
+    NcChatSaveInput in_b;
+    in_b.cur_pos = 9728;
+    in_b.tokens = tok_b;
+    in_b.reused_trunk_segs = r1.trunk_segs;
+    in_b.new_trunk_seg = make_fake_segment(false, 5120, 9728, 0x44);
+    in_b.tail = make_fake_tail(9728, 9728, 0x44);
+    in_b.checkpoints.push_back(make_fake_ckpt(5120, 1, tok_b, 0x11));
+    in_b.checkpoints.back().part_id = r1.ckpt_part_ids[0].second;
+    in_b.checkpoints.push_back(make_fake_ckpt(9728, 4, tok_b, 0x44));
+    in_b.force_ssd = true;
+    const NcChatSaveResult rb = store.save_chat(in_b);
+    store.wait_for_writes();
+    if (!rb.saved || rb.trunk_segs.size() != 2 || rb.trunk_segs[0].part_id != r1.trunk_segs[0].part_id) {
+        std::fprintf(stderr, "FAIL T15: shared prefix segment was not reused\n");
+        return false;
+    }
+
+    // Branch after edit: rewind to 6000 (inside [5120, 9728)) -> plan_slot_export keeps [0, 5120) only.
+    std::vector<NcSlotSegRef> keep_br;
+    int exp_from_br = 0;
+    store.plan_slot_export(r3.trunk_segs, 6000, keep_br, exp_from_br);
+    if (keep_br.size() != 1 || keep_br[0].part_id != r1.trunk_segs[0].part_id || exp_from_br != 5120) {
+        std::fprintf(stderr, "FAIL T15: branch clamp expected keep=1 from=5120, got keep=%zu from=%d\n",
+                     keep_br.size(), exp_from_br);
+        return false;
+    }
+
+    store.shutdown(5000);
+    return true;
+}
+
+// Test 16: RAM budget 0 with SSD dir, RAM->SSD spill order, SSD budget eviction with shared parts.
+bool test_16_chat_store_budgets_and_eviction() {
+    std::printf("[nc_seats_test] Test 16: RAM=0 SSD-only, RAM->SSD spill order, SSD shared-part eviction...\n");
+
+    // 16A: RAM budget 0 with SSD dir goes straight to SSD and is not kept in RAM.
+    {
+        SeatsTempDirGuard dir{make_seats_temp_dir("t16a")};
+        NcChatStoreConfig cfg;
+        cfg.chat_dir = dir.path;
+        cfg.fingerprint = "test_fp_16a";
+        cfg.ram_budget_bytes = 0;
+        cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+        cfg.min_tokens = 256;
+        cfg.min_ssd_delta = 512;
+        cfg.min_seg_rows = 512;
+        cfg.quiet = true;
+
+        NcChatStore store;
+        std::string err;
+        if (!store.init(cfg, err)) {
+            std::fprintf(stderr, "FAIL T16A: init failed: %s\n", err.c_str());
+            return false;
+        }
+        const auto tok = make_seq_tokens(1024, 10);
+        NcChatSaveInput in;
+        in.cur_pos = 1024;
+        in.tokens = tok;
+        in.new_trunk_seg = make_fake_segment(false, 0, 1024, 0x55);
+        in.tail = make_fake_tail(1024, 1024, 0x55);
+        in.checkpoints.push_back(make_fake_ckpt(1024, 1, tok, 0x55));
+        const auto r = store.save_chat(in);
+        store.wait_for_writes();
+        const auto st = store.stats();
+        if (!r.saved || st.ram_chats != 0 || st.ssd_chats != 1) {
+            std::fprintf(stderr, "FAIL T16A: expected ram_chats=0 ssd_chats=1, got ram=%zu ssd=%zu\n",
+                         st.ram_chats, st.ssd_chats);
+            return false;
+        }
+        auto q = tok;
+        q.push_back(999);
+        const auto m = store.find_best_match(q.data(), (int)q.size(), false);
+        if (m.chat_id != r.chat_id || m.in_ram) {
+            std::fprintf(stderr, "FAIL T16A: expected SSD match with in_ram=false\n");
+            return false;
+        }
+        NcSlotRestorePlan plan;
+        if (!store.load_restore_plan(m.chat_id, m.ckpt_part_id, false, plan, err) ||
+            plan.trunk_segs.size() != 1 || plan.trunk_segs[0]->layers[0].k_codes[0] != 0x55) {
+            std::fprintf(stderr, "FAIL T16A: restore from SSD failed: %s\n", err.c_str());
+            return false;
+        }
+        store.shutdown(5000);
+    }
+
+    // 16B: RAM->SSD spill order (oldest spills first when RAM budget is exceeded).
+    {
+        SeatsTempDirGuard dir{make_seats_temp_dir("t16b")};
+        auto seg1 = make_fake_segment(false, 0, 1024, 0x61);
+        const size_t one_chat_bytes = seg1->byte_size() + 4096;
+
+        NcChatStoreConfig cfg;
+        cfg.chat_dir = dir.path;
+        cfg.fingerprint = "test_fp_16b";
+        cfg.ram_budget_bytes = one_chat_bytes + one_chat_bytes / 2;  // fits 1 chat, not 2
+        cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+        cfg.min_tokens = 256;
+        cfg.min_ssd_delta = 512;
+        cfg.min_seg_rows = 512;
+        cfg.quiet = true;
+
+        NcChatStore store;
+        std::string err;
+        if (!store.init(cfg, err)) return false;
+
+        const auto tok1 = make_seq_tokens(1024, 21);
+        NcChatSaveInput in1;
+        in1.cur_pos = 1024;
+        in1.tokens = tok1;
+        in1.new_trunk_seg = seg1;
+        in1.tail = make_fake_tail(1024, 1024, 0x61);
+        in1.checkpoints.push_back(make_fake_ckpt(1024, 1, tok1, 0x61));
+        const auto r1 = store.save_chat(in1);
+
+        const auto tok2 = make_seq_tokens(1024, 22);
+        NcChatSaveInput in2;
+        in2.cur_pos = 1024;
+        in2.tokens = tok2;
+        in2.new_trunk_seg = make_fake_segment(false, 0, 1024, 0x62);
+        in2.tail = make_fake_tail(1024, 1024, 0x62);
+        in2.checkpoints.push_back(make_fake_ckpt(1024, 2, tok2, 0x62));
+        const auto r2 = store.save_chat(in2);
+        store.wait_for_writes();
+
+        auto q1 = tok1; q1.push_back(999);
+        auto q2 = tok2; q2.push_back(999);
+        const auto m1 = store.find_best_match(q1.data(), (int)q1.size(), false);
+        const auto m2 = store.find_best_match(q2.data(), (int)q2.size(), false);
+        if (m1.chat_id != r1.chat_id || m1.in_ram || m2.chat_id != r2.chat_id || !m2.in_ram) {
+            std::fprintf(stderr, "FAIL T16B: expected chat1 spilled (in_ram=%d) and chat2 in RAM (in_ram=%d)\n",
+                         (int)m1.in_ram, (int)m2.in_ram);
+            return false;
+        }
+        store.shutdown(5000);
+    }
+
+    // 16C: SSD budget eviction deletes unshared parts and keeps shared parts referenced by live chats.
+    {
+        SeatsTempDirGuard dir{make_seats_temp_dir("t16c")};
+        auto seg_shared = make_fake_segment(false, 0, 1024, 0x70);
+        const size_t seg_sz = seg_shared->byte_size();
+
+        NcChatStoreConfig cfg;
+        cfg.chat_dir = dir.path;
+        cfg.fingerprint = "test_fp_16c";
+        cfg.ram_budget_bytes = 0;
+        // Budget allows ~3 segments (shared + chat1_tail_seg + chat2_tail_seg), so adding chat3 evicts chat1.
+        cfg.ssd_budget_bytes = seg_sz * 3 + 32768;
+        cfg.min_tokens = 256;
+        cfg.min_ssd_delta = 512;
+        cfg.min_seg_rows = 512;
+        cfg.quiet = true;
+
+        NcChatStore store;
+        std::string err;
+        if (!store.init(cfg, err)) return false;
+
+        const auto pfx = make_seq_tokens(1024, 30);
+
+        // Chat 1: shared [0, 1024) + own [1024, 2048)
+        std::vector<int> tok1 = pfx;
+        auto ext1 = make_seq_tokens(1024, 31);
+        tok1.insert(tok1.end(), ext1.begin(), ext1.end());
+        NcChatSaveInput in1;
+        in1.cur_pos = 1024;
+        in1.tokens = pfx;
+        in1.new_trunk_seg = seg_shared;
+        in1.tail = make_fake_tail(1024, 1024, 0x70);
+        in1.checkpoints.push_back(make_fake_ckpt(1024, 1, pfx, 0x70));
+        const auto r_shared = store.save_chat(in1);
+        store.wait_for_writes();
+
+        NcChatSaveInput in1b;
+        in1b.parent_chat_id = r_shared.chat_id;
+        in1b.cur_pos = 2048;
+        in1b.tokens = tok1;
+        in1b.reused_trunk_segs = r_shared.trunk_segs;
+        in1b.new_trunk_seg = make_fake_segment(false, 1024, 2048, 0x71);
+        in1b.tail = make_fake_tail(2048, 2048, 0x71);
+        in1b.checkpoints.push_back(make_fake_ckpt(2048, 2, tok1, 0x71));
+        const auto r1 = store.save_chat(in1b);
+        store.wait_for_writes();
+
+        // Chat 2: shares [0, 1024) with chat 1 + own [1024, 2048)
+        std::vector<int> tok2 = pfx;
+        auto ext2 = make_seq_tokens(1024, 32);
+        tok2.insert(tok2.end(), ext2.begin(), ext2.end());
+        NcChatSaveInput in2;
+        in2.cur_pos = 2048;
+        in2.tokens = tok2;
+        in2.reused_trunk_segs = r_shared.trunk_segs;
+        in2.new_trunk_seg = make_fake_segment(false, 1024, 2048, 0x72);
+        in2.tail = make_fake_tail(2048, 2048, 0x72);
+        in2.checkpoints.push_back(make_fake_ckpt(2048, 3, tok2, 0x72));
+        const auto r2 = store.save_chat(in2);
+        store.wait_for_writes();
+
+        // Chat 3: completely separate 1024-row segment -> exceeds 3-segment SSD budget and evicts oldest (chat 1) only.
+        const auto tok3 = make_seq_tokens(1024, 33);
+        NcChatSaveInput in3;
+        in3.cur_pos = 1024;
+        in3.tokens = tok3;
+        in3.new_trunk_seg = make_fake_segment(false, 0, 1024, 0x73);
+        in3.tail = make_fake_tail(1024, 1024, 0x73);
+        in3.checkpoints.push_back(make_fake_ckpt(1024, 4, tok3, 0x73));
+        const auto r3 = store.save_chat(in3);
+        store.wait_for_writes();
+
+        // Chat 1 should be evicted, while chat 2 still loads cleanly because the shared segment was kept.
+        auto q1 = tok1; q1.push_back(999);
+        auto q2 = tok2; q2.push_back(999);
+        const auto m1 = store.find_best_match(q1.data(), (int)q1.size(), false);
+        const auto m2 = store.find_best_match(q2.data(), (int)q2.size(), false);
+        if (!r3.saved || m1.chat_id == r1.chat_id || m2.chat_id != r2.chat_id) {
+            std::fprintf(stderr, "FAIL T16C: expected chat1 evicted and chat2 kept (m1=%llu m2=%llu)\n",
+                         (unsigned long long)m1.chat_id, (unsigned long long)m2.chat_id);
+            return false;
+        }
+        NcSlotRestorePlan plan2;
+        if (!store.load_restore_plan(m2.chat_id, m2.ckpt_part_id, false, plan2, err) ||
+            plan2.trunk_segs.size() != 2 || plan2.trunk_segs[0]->layers[0].k_codes[0] != 0x70) {
+            std::fprintf(stderr, "FAIL T16C: shared segment missing after chat1 eviction: %s\n", err.c_str());
+            return false;
+        }
+        store.shutdown(5000);
+    }
+
+    return true;
+}
+
+// Test 17: Restart from folder, corruption handling, leftover .nctmp cleanup, second lock, shutdown deadline.
+bool test_17_chat_store_restart_corrupt_lock_deadline() {
+    std::printf("[nc_seats_test] Test 17: Restart, corruption, .nctmp cleanup, lock, shutdown deadline...\n");
+    namespace fs = std::filesystem;
+    SeatsTempDirGuard dir{make_seats_temp_dir("t17")};
+
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_17";
+    cfg.ram_budget_bytes = 0;
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 512;
+    cfg.quiet = true;
+
+    const auto tok1 = make_seq_tokens(1024, 41);
+    const auto tok2 = make_seq_tokens(1024, 42);
+    const auto tok3 = make_seq_tokens(1024, 43);
+    uint64_t id1 = 0, id2 = 0, id3 = 0;
+    uint64_t seg1_part = 0, seg2_part = 0, seg3_part = 0;
+    std::string fp_dir;
+
+    {
+        NcChatStore store1;
+        std::string err;
+        if (!store1.init(cfg, err) || !store1.ssd_active()) return false;
+        fp_dir = store1.fingerprint_dir().string();
+
+        // Second lock on the same folder: runs without SSD instead of failing.
+        NcChatStore store_second;
+        if (!store_second.init(cfg, err) || store_second.ssd_active()) {
+            std::fprintf(stderr, "FAIL T17: second lock must run without SSD\n");
+            return false;
+        }
+        store_second.shutdown(1000);
+
+        auto save_one = [&](const std::vector<int>& tok, uint8_t tag, uint64_t& out_id, uint64_t& out_seg) -> bool {
+            NcChatSaveInput in;
+            in.cur_pos = 1024;
+            in.tokens = tok;
+            in.new_trunk_seg = make_fake_segment(false, 0, 1024, tag);
+            in.tail = make_fake_tail(1024, 1024, tag);
+            in.checkpoints.push_back(make_fake_ckpt(1024, 1, tok, tag));
+            const auto r = store1.save_chat(in);
+            store1.wait_for_writes();
+            if (!r.saved || r.trunk_segs.empty()) return false;
+            out_id = r.chat_id;
+            out_seg = r.trunk_segs[0].part_id;
+            return true;
+        };
+        if (!save_one(tok1, 0x81, id1, seg1_part) ||
+            !save_one(tok2, 0x82, id2, seg2_part) ||
+            !save_one(tok3, 0x83, id3, seg3_part)) {
+            std::fprintf(stderr, "FAIL T17: initial saves failed\n");
+            return false;
+        }
+        store1.shutdown(5000);
+    }
+
+    // Plant a leftover .nctmp file before restart.
+    const fs::path leftover_tmp = fs::path(fp_dir) / "orphan_leftover.nctmp";
+    {
+        std::ofstream ofs(leftover_tmp, std::ios::binary);
+        ofs << "partial";
+    }
+
+    // Restart from folder: leftover .nctmp must be removed and saved chats must restore.
+    {
+        NcChatStore store2;
+        std::string err;
+        if (!store2.init(cfg, err) || !store2.ssd_active()) {
+            std::fprintf(stderr, "FAIL T17: restart init failed: %s\n", err.c_str());
+            return false;
+        }
+        if (fs::exists(leftover_tmp)) {
+            std::fprintf(stderr, "FAIL T17: leftover .nctmp was not removed at startup\n");
+            return false;
+        }
+
+        auto q1 = tok1; q1.push_back(999);
+        auto q2 = tok2; q2.push_back(999);
+        auto q3 = tok3; q3.push_back(999);
+        const auto m1 = store2.find_best_match(q1.data(), (int)q1.size(), false);
+        const auto m2 = store2.find_best_match(q2.data(), (int)q2.size(), false);
+        const auto m3 = store2.find_best_match(q3.data(), (int)q3.size(), false);
+        NcSlotRestorePlan plan;
+        if (m1.chat_id != id1 || m1.ckpt_part_id == 0 ||
+            m2.chat_id != id2 || m2.ckpt_part_id == 0 ||
+            m3.chat_id != id3 || m3.ckpt_part_id == 0 ||
+            !store2.load_restore_plan(m1.chat_id, m1.ckpt_part_id, false, plan, err) ||
+            plan.trunk_segs[0]->layers[0].k_codes[0] != 0x81) {
+            std::fprintf(stderr, "FAIL T17: restart restore chat1 failed: %s\n", err.c_str());
+            return false;
+        }
+
+        auto seg_path = [&](uint64_t pid) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "seg_%016llx.ncpart", (unsigned long long)pid);
+            return fs::path(fp_dir) / buf;
+        };
+        if (!fs::exists(seg_path(seg1_part)) || !fs::exists(seg_path(seg2_part)) || !fs::exists(seg_path(seg3_part))) {
+            std::fprintf(stderr, "FAIL T17: expected seg_*.ncpart files on disk\n");
+            return false;
+        }
+
+        // Corruption 1: flipped byte in chat1's segment file -> checksum mismatch.
+        {
+            std::fstream fs_corrupt(seg_path(seg1_part), std::ios::in | std::ios::out | std::ios::binary);
+            fs_corrupt.seekg(32, std::ios::beg);
+            char b = 0;
+            fs_corrupt.read(&b, 1);
+            b ^= 0x01;
+            fs_corrupt.seekp(32, std::ios::beg);
+            fs_corrupt.write(&b, 1);
+        }
+        if (store2.load_restore_plan(id1, m1.ckpt_part_id, false, plan, err)) {
+            std::fprintf(stderr, "FAIL T17: flipped byte should fail restore\n");
+            return false;
+        }
+
+        // Corruption 2: truncated segment file for chat2.
+        {
+            std::error_code ec;
+            fs::resize_file(seg_path(seg2_part), 20, ec);
+        }
+        if (store2.load_restore_plan(id2, m2.ckpt_part_id, false, plan, err)) {
+            std::fprintf(stderr, "FAIL T17: truncated file should fail restore\n");
+            return false;
+        }
+
+        // Corruption 3: missing segment file for chat3.
+        {
+            std::error_code ec;
+            fs::remove(seg_path(seg3_part), ec);
+        }
+        if (store2.load_restore_plan(id3, m3.ckpt_part_id, false, plan, err)) {
+            std::fprintf(stderr, "FAIL T17: missing part should fail restore\n");
+            return false;
+        }
+        store2.shutdown(5000);
+    }
+
+    // Shutdown deadline: slow writer stops within deadline instead of hanging.
+    {
+        SeatsTempDirGuard slow_dir{make_seats_temp_dir("t17_slow")};
+        NcChatStoreConfig scfg = cfg;
+        scfg.chat_dir = slow_dir.path;
+        scfg.fingerprint = "test_fp_17_slow";
+        scfg.debug_write_delay_ms = 250;
+
+        NcChatStore slow_store;
+        std::string err;
+        if (!slow_store.init(scfg, err)) return false;
+        for (int i = 0; i < 6; ++i) {
+            const auto tk = make_seq_tokens(1024, 50 + i);
+            NcChatSaveInput in;
+            in.cur_pos = 1024;
+            in.tokens = tk;
+            in.new_trunk_seg = make_fake_segment(false, 0, 1024, (uint8_t)(0x90 + i));
+            in.tail = make_fake_tail(1024, 1024, (uint8_t)(0x90 + i));
+            in.checkpoints.push_back(make_fake_ckpt(1024, (uint64_t)(i + 1), tk, (uint8_t)(0x90 + i)));
+            in.force_ssd = true;
+            slow_store.save_chat(in);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        slow_store.shutdown(150);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+        if (elapsed_ms > 900) {
+            std::fprintf(stderr, "FAIL T17: shutdown exceeded deadline (elapsed=%lld ms)\n",
+                         (long long)elapsed_ms);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Test 18 (S1): Branch inside a segment (clamped ref), save, and restore.
+bool test_18_chat_store_clamped_segment_ref() {
+    std::printf("[nc_seats_test] Test 18: Clamped segment ref after branch (S1)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t18")};
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_18";
+    cfg.ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 1024;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err)) return false;
+
+    const auto tok_a = make_seq_tokens(4096, 101);
+    NcChatSaveInput in_a;
+    in_a.cur_pos = 4096;
+    in_a.tokens = tok_a;
+    in_a.new_trunk_seg = make_fake_segment(false, 0, 4096, 0x11);
+    in_a.tail = make_fake_tail(4096, 4096, 0x11);
+    in_a.checkpoints.push_back(make_fake_ckpt(4096, 1, tok_a, 0x11));
+    const auto ra = store.save_chat(in_a);
+    if (!ra.saved || ra.trunk_segs.size() != 1) return false;
+
+    // Branch at row 2048 inside [0, 4096): slot clamps saved_trunk_segs[0].row_end to 2048.
+    std::vector<NcSlotSegRef> clamped = {{ra.trunk_segs[0].part_id, 0, 2048}};
+    std::vector<NcSlotSegRef> keep;
+    int exp_from = 0;
+    store.plan_slot_export(clamped, 4096, keep, exp_from);
+    if (keep.size() != 1 || keep[0].row_end != 2048 || exp_from != 2048) {
+        std::fprintf(stderr, "FAIL T18: plan_slot_export failed on clamped ref\n");
+        return false;
+    }
+
+    std::vector<int> tok_b(tok_a.begin(), tok_a.begin() + 2048);
+    auto ext_b = make_seq_tokens(2048, 102);
+    tok_b.insert(tok_b.end(), ext_b.begin(), ext_b.end());
+    NcChatSaveInput in_b;
+    in_b.cur_pos = 4096;
+    in_b.tokens = tok_b;
+    in_b.reused_trunk_segs = keep;
+    in_b.new_trunk_seg = make_fake_segment(false, 2048, 4096, 0x22);
+    in_b.tail = make_fake_tail(4096, 4096, 0x22);
+    in_b.checkpoints.push_back(make_fake_ckpt(4096, 2, tok_b, 0x22));
+    const auto rb = store.save_chat(in_b);
+    if (!rb.saved) return false;
+
+    auto qb = tok_b; qb.push_back(999);
+    const auto mb = store.find_best_match(qb.data(), (int)qb.size(), false);
+    NcSlotRestorePlan plan;
+    if (mb.chat_id != rb.chat_id ||
+        !store.load_restore_plan(mb.chat_id, mb.ckpt_part_id, false, plan, err) ||
+        plan.trunk_segs.size() != 2 || plan.trunk_seg_ends.size() != 2 ||
+        plan.trunk_seg_ends[0] != 2048 || plan.trunk_seg_ends[1] != 4096 ||
+        plan.trunk_segs[0]->row_end != 4096 || plan.trunk_segs[1]->layers[0].k_codes[0] != 0x22) {
+        std::fprintf(stderr, "FAIL T18: clamped segment restore failed: %s\n", err.c_str());
+        return false;
+    }
+    store.shutdown(5000);
+    return true;
+}
+
+// Test 19 (S2): Three chats with RAM budget for two spills only the oldest.
+bool test_19_chat_store_ram_budget_no_over_evict() {
+    std::printf("[nc_seats_test] Test 19: RAM budget for 2 of 3 chats spills only oldest (S2)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t19")};
+
+    auto probe_seg = make_fake_segment(false, 0, 1024, 0x10);
+    const auto probe_tok = make_seq_tokens(1024, 200);
+    auto probe_tail = make_fake_tail(1024, 1024, 0x10);
+    auto probe_ckpt = make_fake_ckpt(1024, 1, probe_tok, 0x10);
+    const size_t one_chat = probe_seg->byte_size() + probe_tail->byte_size() + probe_ckpt.data->byte_size();
+
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_19";
+    cfg.ram_budget_bytes = one_chat * 2 + one_chat / 2;  // fits 2 chats, not 3
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 512;
+    cfg.debug_write_delay_ms = 60;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err)) return false;
+
+    auto save_chat_n = [&](int seed, uint8_t tag, std::vector<int>& out_tok) {
+        out_tok = make_seq_tokens(1024, seed);
+        NcChatSaveInput in;
+        in.cur_pos = 1024;
+        in.tokens = out_tok;
+        in.new_trunk_seg = make_fake_segment(false, 0, 1024, tag);
+        in.tail = make_fake_tail(1024, 1024, tag);
+        in.checkpoints.push_back(make_fake_ckpt(1024, (uint64_t)seed, out_tok, tag));
+        return store.save_chat(in);
+    };
+
+    std::vector<int> t1, t2, t3;
+    const auto r1 = save_chat_n(201, 0x11, t1);
+    const auto r2 = save_chat_n(202, 0x12, t2);
+    const auto r3 = save_chat_n(203, 0x13, t3);
+    store.wait_for_writes();
+
+    const auto st = store.stats();
+    auto q1 = t1; q1.push_back(999);
+    auto q2 = t2; q2.push_back(999);
+    auto q3 = t3; q3.push_back(999);
+    const auto m1 = store.find_best_match(q1.data(), (int)q1.size(), false);
+    const auto m2 = store.find_best_match(q2.data(), (int)q2.size(), false);
+    const auto m3 = store.find_best_match(q3.data(), (int)q3.size(), false);
+    if (st.ram_chats != 2 || st.ssd_chats != 1 ||
+        m1.chat_id != r1.chat_id || m1.in_ram ||
+        m2.chat_id != r2.chat_id || !m2.in_ram ||
+        m3.chat_id != r3.chat_id || !m3.in_ram) {
+        std::fprintf(stderr, "FAIL T19: expected ram=2 ssd=1 (m1_ram=%d m2_ram=%d m3_ram=%d), got ram=%zu ssd=%zu\n",
+                     (int)m1.in_ram, (int)m2.in_ram, (int)m3.in_ram, st.ram_chats, st.ssd_chats);
+        return false;
+    }
+    store.shutdown(5000);
+    return true;
+}
+
+// Test 20 (S3): Two quick saves of one chat with debug_write_delay_ms, restore, restart and restore.
+bool test_20_chat_store_overlapping_writes_same_chat() {
+    std::printf("[nc_seats_test] Test 20: Two quick saves of one chat while writing (S3)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t20")};
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_20";
+    cfg.ram_budget_bytes = 0;
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 512;
+    cfg.debug_write_delay_ms = 60;
+    cfg.quiet = true;
+
+    const auto tok1 = make_seq_tokens(1024, 301);
+    std::vector<int> tok2 = tok1;
+    auto ext2 = make_seq_tokens(1024, 302);
+    tok2.insert(tok2.end(), ext2.begin(), ext2.end());
+    std::vector<int> tok3 = tok2;
+    auto ext3 = make_seq_tokens(1024, 303);
+    tok3.insert(tok3.end(), ext3.begin(), ext3.end());
+    auto q3 = tok3; q3.push_back(999);
+
+    uint64_t cid = 0;
+    {
+        NcChatStore store;
+        std::string err;
+        if (!store.init(cfg, err)) return false;
+
+        NcChatSaveInput in1;
+        in1.cur_pos = 1024;
+        in1.tokens = tok1;
+        in1.new_trunk_seg = make_fake_segment(false, 0, 1024, 0x31);
+        in1.tail = make_fake_tail(1024, 1024, 0x31);
+        in1.checkpoints.push_back(make_fake_ckpt(1024, 1, tok1, 0x31));
+        const auto r1 = store.save_chat(in1);
+        store.wait_for_writes();
+        if (!r1.saved) return false;
+        cid = r1.chat_id;
+
+        // Queue two saves of the same chat back-to-back without waiting in between.
+        NcChatSaveInput in2;
+        in2.parent_chat_id = cid;
+        in2.cur_pos = 2048;
+        in2.tokens = tok2;
+        in2.reused_trunk_segs = r1.trunk_segs;
+        in2.new_trunk_seg = make_fake_segment(false, 1024, 2048, 0x32);
+        in2.tail = make_fake_tail(2048, 2048, 0x32);
+        in2.checkpoints.push_back(make_fake_ckpt(2048, 2, tok2, 0x32));
+        const auto r2 = store.save_chat(in2);
+
+        NcChatSaveInput in3;
+        in3.parent_chat_id = cid;
+        in3.cur_pos = 3072;
+        in3.tokens = tok3;
+        in3.reused_trunk_segs = r2.trunk_segs;
+        in3.new_trunk_seg = make_fake_segment(false, 2048, 3072, 0x33);
+        in3.tail = make_fake_tail(3072, 3072, 0x33);
+        in3.checkpoints.push_back(make_fake_ckpt(3072, 3, tok3, 0x33));
+        const auto r3 = store.save_chat(in3);
+        store.wait_for_writes();
+
+        const auto m = store.find_best_match(q3.data(), (int)q3.size(), false);
+        NcSlotRestorePlan plan;
+        if (!r2.saved || !r3.saved || m.chat_id != cid || m.matched_pos != 3072 ||
+            !store.load_restore_plan(m.chat_id, m.ckpt_part_id, false, plan, err) ||
+            plan.trunk_segs.size() != 3 ||
+            plan.trunk_segs[0]->layers[0].k_codes[0] != 0x31 ||
+            plan.trunk_segs[1]->layers[0].k_codes[0] != 0x32 ||
+            plan.trunk_segs[2]->layers[0].k_codes[0] != 0x33) {
+            std::fprintf(stderr, "FAIL T20: live restore after quick saves failed: %s\n", err.c_str());
+            return false;
+        }
+        store.shutdown(5000);
+    }
+
+    // Restart from disk and verify all 3 segments still exist and restore cleanly.
+    {
+        cfg.debug_write_delay_ms = 0;
+        NcChatStore store2;
+        std::string err;
+        if (!store2.init(cfg, err)) return false;
+        const auto m = store2.find_best_match(q3.data(), (int)q3.size(), false);
+        NcSlotRestorePlan plan;
+        if (m.chat_id != cid || m.matched_pos != 3072 ||
+            !store2.load_restore_plan(m.chat_id, m.ckpt_part_id, false, plan, err) ||
+            plan.trunk_segs.size() != 3 ||
+            plan.trunk_segs[0]->layers[0].k_codes[0] != 0x31 ||
+            plan.trunk_segs[1]->layers[0].k_codes[0] != 0x32 ||
+            plan.trunk_segs[2]->layers[0].k_codes[0] != 0x33) {
+            std::fprintf(stderr, "FAIL T20: restart restore after quick saves failed: %s\n", err.c_str());
+            return false;
+        }
+        store2.shutdown(5000);
+    }
+    return true;
+}
+
+// Test 21 (S4): Chat is findable and restorable while its SSD write is still running.
+bool test_21_chat_store_find_during_write() {
+    std::printf("[nc_seats_test] Test 21: Find and restore while SSD write is running (S4)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t21")};
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_21";
+    cfg.ram_budget_bytes = 0;
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 512;
+    cfg.debug_write_delay_ms = 200;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err)) return false;
+
+    const auto tok = make_seq_tokens(1024, 401);
+    NcChatSaveInput in;
+    in.cur_pos = 1024;
+    in.tokens = tok;
+    in.new_trunk_seg = make_fake_segment(false, 0, 1024, 0xA1);
+    in.tail = make_fake_tail(1024, 1024, 0xA1);
+    in.checkpoints.push_back(make_fake_ckpt(1024, 1, tok, 0xA1));
+    const auto r = store.save_chat(in);
+    if (!r.saved || store.stats().pending_writes == 0) {
+        std::fprintf(stderr, "FAIL T21: expected pending write in progress\n");
+        return false;
+    }
+
+    auto q = tok; q.push_back(999);
+    const auto m = store.find_best_match(q.data(), (int)q.size(), false);
+    NcSlotRestorePlan plan;
+    if (m.chat_id != r.chat_id || m.matched_pos != 1024 ||
+        !store.load_restore_plan(m.chat_id, m.ckpt_part_id, false, plan, err) ||
+        plan.trunk_segs.size() != 1 || plan.trunk_segs[0]->layers[0].k_codes[0] != 0xA1) {
+        std::fprintf(stderr, "FAIL T21: find/restore during write failed (chat=%llu pos=%d err=%s)\n",
+                     (unsigned long long)m.chat_id, m.matched_pos, err.c_str());
+        return false;
+    }
+    auto tok_plus = tok;
+    auto extra = make_seq_tokens(256, 402);
+    tok_plus.insert(tok_plus.end(), extra.begin(), extra.end());
+    if (store.would_save(tok_plus, false)) {
+        std::fprintf(stderr, "FAIL T21: best_ssd_prefix_pos_locked ignored pending write\n");
+        return false;
+    }
+
+    store.wait_for_writes();
+    store.shutdown(5000);
+    return true;
+}
+
+// Test 22 (S5): Grow by less than min_ssd_delta, evict from RAM, old SSD copy still found and restored.
+bool test_22_chat_store_ram_evict_keeps_ssd_copy() {
+    std::printf("[nc_seats_test] Test 22: RAM evict after small growth keeps valid SSD copy (S5)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t22")};
+
+    auto probe_seg = make_fake_segment(false, 0, 2048, 0xB0);
+    const auto probe_tok = make_seq_tokens(2048, 500);
+    auto probe_tail = make_fake_tail(2048, 2048, 0xB0);
+    auto probe_ckpt = make_fake_ckpt(2048, 1, probe_tok, 0xB0);
+    const size_t one_chat = probe_seg->byte_size() + probe_tail->byte_size() + probe_ckpt.data->byte_size();
+
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_22";
+    cfg.ram_budget_bytes = one_chat;  // fits B alone, not A's growth + B
+    cfg.ssd_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 1024;
+    cfg.min_seg_rows = 512;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err)) return false;
+
+    // 1. Put chat A (2048 tokens) on SSD.
+    const auto tok_a1 = make_seq_tokens(2048, 501);
+    NcChatSaveInput in_a1;
+    in_a1.cur_pos = 2048;
+    in_a1.tokens = tok_a1;
+    in_a1.new_trunk_seg = make_fake_segment(false, 0, 2048, 0xB1);
+    in_a1.tail = make_fake_tail(2048, 2048, 0xB1);
+    in_a1.checkpoints.push_back(make_fake_ckpt(2048, 1, tok_a1, 0xB1));
+    in_a1.force_ssd = true;
+    const auto ra1 = store.save_chat(in_a1);
+    store.wait_for_writes();
+    if (!ra1.saved) return false;
+
+    // 2. Grow chat A by 512 tokens (< min_ssd_delta=1024) in RAM only.
+    std::vector<int> tok_a2 = tok_a1;
+    auto ext = make_seq_tokens(512, 502);
+    tok_a2.insert(tok_a2.end(), ext.begin(), ext.end());
+    NcChatSaveInput in_a2;
+    in_a2.parent_chat_id = ra1.chat_id;
+    in_a2.cur_pos = 2560;
+    in_a2.tokens = tok_a2;
+    in_a2.reused_trunk_segs = ra1.trunk_segs;
+    in_a2.new_trunk_seg = make_fake_segment(false, 2048, 2560, 0xB2);
+    in_a2.tail = make_fake_tail(2560, 2560, 0xB2);
+    in_a2.checkpoints.push_back(make_fake_ckpt(2048, 1, tok_a2, 0xB1));
+    in_a2.checkpoints.back().part_id = ra1.ckpt_part_ids[0].second;
+    in_a2.checkpoints.push_back(make_fake_ckpt(2560, 2, tok_a2, 0xB2));
+    in_a2.force_ssd = false;
+    const auto ra2 = store.save_chat(in_a2);
+    if (!ra2.saved || ra2.chat_id != ra1.chat_id) return false;
+
+    // 3. Save chat B in RAM to evict chat A from RAM (triggers ram_evict_kept_ssd).
+    const auto tok_b = make_seq_tokens(2048, 503);
+    NcChatSaveInput in_b;
+    in_b.cur_pos = 2048;
+    in_b.tokens = tok_b;
+    in_b.new_trunk_seg = make_fake_segment(false, 0, 2048, 0xB3);
+    in_b.tail = make_fake_tail(2048, 2048, 0xB3);
+    in_b.checkpoints.push_back(make_fake_ckpt(2048, 3, tok_b, 0xB3));
+    const auto rb = store.save_chat(in_b);
+    store.wait_for_writes();
+    if (!rb.saved || store.stats().ram_chats != 1) {
+        std::fprintf(stderr, "FAIL T22: expected B in RAM and A evicted from RAM (ram_chats=%zu)\n",
+                     store.stats().ram_chats);
+        return false;
+    }
+
+    // 4. Old SSD copy of chat A (2048 tokens) must still be found and restored.
+    auto qa = tok_a2; qa.push_back(999);
+    const auto ma = store.find_best_match(qa.data(), (int)qa.size(), false);
+    NcSlotRestorePlan plan;
+    if (ma.chat_id != ra1.chat_id || ma.matched_pos != 2048 || ma.in_ram ||
+        !store.load_restore_plan(ma.chat_id, ma.ckpt_part_id, false, plan, err) ||
+        plan.target_pos != 2048 || plan.trunk_segs.size() != 1 ||
+        plan.trunk_segs[0]->layers[0].k_codes[0] != 0xB1) {
+        std::fprintf(stderr, "FAIL T22: old SSD copy lost after ram_evict_kept_ssd (chat=%llu pos=%d ram=%d err=%s)\n",
+                     (unsigned long long)ma.chat_id, ma.matched_pos, (int)ma.in_ram, err.c_str());
+        return false;
+    }
+    store.shutdown(5000);
+    return true;
+}
+
+// Test 23 (P3): SSD eviction must not delete an SSD-only part still referenced by a RAM version.
+bool test_23_chat_store_ssd_evict_keeps_ram_pinned_parts() {
+    std::printf("[nc_seats_test] Test 23: SSD eviction keeps SSD-only part referenced by RAM chat (P3)...\n");
+    SeatsTempDirGuard dir{make_seats_temp_dir("t23")};
+
+    const size_t seg_sz = make_fake_segment(false, 0, 1024, 0xC0)->byte_size();
+    NcChatStoreConfig cfg;
+    cfg.chat_dir = dir.path;
+    cfg.fingerprint = "test_fp_23";
+    cfg.ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.ssd_budget_bytes = seg_sz + 16384;  // fits 1 chat on SSD, not 2
+    cfg.min_tokens = 256;
+    cfg.min_ssd_delta = 512;
+    cfg.min_seg_rows = 512;
+    cfg.quiet = true;
+
+    NcChatStore store;
+    std::string err;
+    if (!store.init(cfg, err)) return false;
+
+    // 1. Save chat A (1024 tokens) straight to SSD so segment [0, 1024) lives only on SSD.
+    const auto tok_a1 = make_seq_tokens(1024, 601);
+    NcChatSaveInput in_a1;
+    in_a1.cur_pos = 1024;
+    in_a1.tokens = tok_a1;
+    in_a1.new_trunk_seg = make_fake_segment(false, 0, 1024, 0xC1);
+    in_a1.tail = make_fake_tail(1024, 1024, 0xC1);
+    in_a1.checkpoints.push_back(make_fake_ckpt(1024, 1, tok_a1, 0xC1));
+    in_a1.force_ssd = true;
+    const auto ra1 = store.save_chat(in_a1);
+    store.wait_for_writes();
+    if (!ra1.saved) return false;
+
+    // 2. Grow chat A in RAM, reusing the SSD-only segment [0, 1024).
+    std::vector<int> tok_a2 = tok_a1;
+    auto ext = make_seq_tokens(512, 602);
+    tok_a2.insert(tok_a2.end(), ext.begin(), ext.end());
+    NcChatSaveInput in_a2;
+    in_a2.parent_chat_id = ra1.chat_id;
+    in_a2.cur_pos = 1536;
+    in_a2.tokens = tok_a2;
+    in_a2.reused_trunk_segs = ra1.trunk_segs;
+    in_a2.new_trunk_seg = make_fake_segment(false, 1024, 1536, 0xC2);
+    in_a2.tail = make_fake_tail(1536, 1536, 0xC2);
+    in_a2.checkpoints.push_back(make_fake_ckpt(1024, 1, tok_a2, 0xC1));
+    in_a2.checkpoints.back().part_id = ra1.ckpt_part_ids[0].second;
+    in_a2.checkpoints.push_back(make_fake_ckpt(1536, 2, tok_a2, 0xC2));
+    in_a2.force_ssd = false;
+    const auto ra2 = store.save_chat(in_a2);
+    if (!ra2.saved || ra2.chat_id != ra1.chat_id) return false;
+
+    // 3. Save chat B straight to SSD so SSD budget evicts chat A's ssd version.
+    const auto tok_b = make_seq_tokens(1024, 603);
+    NcChatSaveInput in_b;
+    in_b.cur_pos = 1024;
+    in_b.tokens = tok_b;
+    in_b.new_trunk_seg = make_fake_segment(false, 0, 1024, 0xC3);
+    in_b.tail = make_fake_tail(1024, 1024, 0xC3);
+    in_b.checkpoints.push_back(make_fake_ckpt(1024, 3, tok_b, 0xC3));
+    in_b.force_ssd = true;
+    const auto rb = store.save_chat(in_b);
+    store.wait_for_writes();
+    if (!rb.saved) return false;
+
+    // 4. Chat A in RAM must still be found and restore with both segments intact.
+    auto qa = tok_a2; qa.push_back(999);
+    const auto ma = store.find_best_match(qa.data(), (int)qa.size(), false);
+    NcSlotRestorePlan plan;
+    if (ma.chat_id != ra1.chat_id || ma.matched_pos != 1536 || !ma.in_ram ||
+        !store.load_restore_plan(ma.chat_id, ma.ckpt_part_id, false, plan, err) ||
+        plan.trunk_segs.size() != 2 ||
+        plan.trunk_segs[0]->layers[0].k_codes[0] != 0xC1 ||
+        plan.trunk_segs[1]->layers[0].k_codes[0] != 0xC2) {
+        std::fprintf(stderr, "FAIL T23: RAM chat lost SSD-only part after SSD eviction (chat=%llu pos=%d err=%s)\n",
+                     (unsigned long long)ma.chat_id, ma.matched_pos, err.c_str());
+        return false;
+    }
+    store.shutdown(5000);
+    return true;
+}
+
+bool test_24_prefill_slices_two_splits() {
+    using strata::nemochonk::NcEncodedImage;
+    using strata::nemochonk::NcImageSpan;
+    using strata::nemochonk::NcPrefillSlice;
+    using strata::nemochonk::nc_build_prefill_slices;
+
+    struct Exp {
+        bool is_image;
+        int start_pos;
+        int len;
+        int img_off;
+        bool ckpt;
+    };
+    auto check = [](const char* name, const std::vector<NcPrefillSlice>& got,
+                    const std::vector<Exp>& exp) -> bool {
+        if (got.size() != exp.size()) {
+            std::fprintf(stderr, "[test_24] %s: size %zu != %zu\n", name, got.size(), exp.size());
+            return false;
+        }
+        for (size_t i = 0; i < exp.size(); ++i) {
+            if (got[i].is_image != exp[i].is_image ||
+                got[i].start_pos != exp[i].start_pos ||
+                got[i].len != exp[i].len ||
+                got[i].img_off != exp[i].img_off ||
+                got[i].checkpoint_after != exp[i].ckpt) {
+                std::fprintf(stderr,
+                             "[test_24] %s[%zu]: got(img=%d,pos=%d,len=%d,off=%d,ckpt=%d) "
+                             "exp(img=%d,pos=%d,len=%d,off=%d,ckpt=%d)\n",
+                             name, i, (int)got[i].is_image, got[i].start_pos, got[i].len,
+                             got[i].img_off, (int)got[i].checkpoint_after, (int)exp[i].is_image,
+                             exp[i].start_pos, exp[i].len, exp[i].img_off, (int)exp[i].ckpt);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const std::vector<NcImageSpan> no_imgs;
+
+    // 4-arg call stays identical.
+    if (!check("four_arg", nc_build_prefill_slices(100, no_imgs, 0, 40),
+               {{false, 0, 40, 0, true}, {false, 40, 60, 0, false}})) {
+        return false;
+    }
+
+    // Two splits without pictures.
+    if (!check("two_splits_text", nc_build_prefill_slices(100, no_imgs, 0, 40, 99),
+               {{false, 0, 40, 0, true}, {false, 40, 59, 0, true}, {false, 99, 1, 0, false}})) {
+        return false;
+    }
+
+    // Two splits with pictures: one crossing split_pos, one ending at split_pos2 = prompt_len - 1.
+    auto img1 = std::make_shared<NcEncodedImage>();
+    auto img2 = std::make_shared<NcEncodedImage>();
+    NcImageSpan sp1;
+    sp1.start_pos = 30;
+    sp1.len = 20;
+    sp1.img = img1;
+    NcImageSpan sp2;
+    sp2.start_pos = 80;
+    sp2.len = 19;
+    sp2.img = img2;
+    const std::vector<NcImageSpan> imgs = {sp1, sp2};
+    const auto got_imgs = nc_build_prefill_slices(100, imgs, 0, 40, 99);
+    if (!check("two_splits_imgs", got_imgs,
+               {{false, 0, 30, 0, false},
+                {true, 30, 10, 0, true},
+                {true, 40, 10, 10, false},
+                {false, 50, 30, 0, false},
+                {true, 80, 19, 0, true},
+                {false, 99, 1, 0, false}})) {
+        return false;
+    }
+    if (got_imgs[1].img != img1 || got_imgs[2].img != img1 || got_imgs[4].img != img2) {
+        std::fprintf(stderr, "[test_24] two_splits_imgs: wrong image pointer\n");
+        return false;
+    }
+
+    // Second split equal to the first.
+    if (!check("equal_splits", nc_build_prefill_slices(100, no_imgs, 0, 98, 98),
+               {{false, 0, 98, 0, true}, {false, 98, 2, 0, false}})) {
+        return false;
+    }
+
+    // cache_n past the first split.
+    if (!check("cache_past_first", nc_build_prefill_slices(100, no_imgs, 50, 40, 99),
+               {{false, 50, 49, 0, true}, {false, 99, 1, 0, false}})) {
+        return false;
+    }
+
+    // Very short prompts: 1, 2, and 9 tokens.
+    if (!check("len_1", nc_build_prefill_slices(1, no_imgs, 0, 0, 0),
+               {{false, 0, 1, 0, false}})) {
+        return false;
+    }
+    if (!check("len_2", nc_build_prefill_slices(2, no_imgs, 0, 0, 1),
+               {{false, 0, 1, 0, true}, {false, 1, 1, 0, false}})) {
+        return false;
+    }
+    if (!check("len_9", nc_build_prefill_slices(9, no_imgs, 0, 0, 8),
+               {{false, 0, 8, 0, true}, {false, 8, 1, 0, false}})) {
+        return false;
+    }
+    if (!check("len_9_cached", nc_build_prefill_slices(9, no_imgs, 1, 0, 0),
+               {{false, 1, 8, 0, false}})) {
+        return false;
+    }
+
+    return true;
+}
+
+bool test_25_head_checkpoint() {
+    std::printf("[nc_seats_test] Test 25: Head checkpoint split, slices, drop rule, and SSD filter...\n");
+    using strata::nemochonk::NcImageSpan;
+    using strata::nemochonk::NcPrefillSlice;
+    using strata::nemochonk::nc_build_prefill_slices;
+    using strata::nemochonk::nc_head_split_pos;
+
+    constexpr int kSysEnd = 18;
+    constexpr int kToolsEnd = 6;
+    constexpr int kInst = 3;
+    constexpr int kCkptEvery = 28672;
+    constexpr int kMinHead = 2048;
+
+    // 1. Head position cases.
+    {
+        // No system prompt.
+        std::vector<int> p(3000, 100);
+        p[1] = kInst;
+        if (nc_head_split_pos(p.data(), (int)p.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: expected 0 when no system prompt\n");
+            return false;
+        }
+
+        // System only.
+        std::vector<int> p_sys(3000, 100);
+        p_sys[2500] = kSysEnd;
+        p_sys[2510] = kInst;
+        if (nc_head_split_pos(p_sys.data(), (int)p_sys.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 2501) {
+            std::fprintf(stderr, "FAIL T25: system-only head mismatch\n");
+            return false;
+        }
+        // Already cached at or past head -> 0.
+        if (nc_head_split_pos(p_sys.data(), (int)p_sys.size(), 2501, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: expected 0 when reused >= head\n");
+            return false;
+        }
+
+        // System + tools -> later marker wins.
+        std::vector<int> p_tools(5000, 100);
+        p_tools[2500] = kSysEnd;
+        p_tools[4000] = kToolsEnd;
+        p_tools[4020] = kInst;
+        if (nc_head_split_pos(p_tools.data(), (int)p_tools.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 4001) {
+            std::fprintf(stderr, "FAIL T25: system+tools head mismatch\n");
+            return false;
+        }
+
+        // Markers after first [INST] are ignored.
+        std::vector<int> p_after(5000, 100);
+        p_after[2500] = kSysEnd;
+        p_after[2600] = kInst;
+        p_after[4000] = kToolsEnd;
+        if (nc_head_split_pos(p_after.data(), (int)p_after.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 2501) {
+            std::fprintf(stderr, "FAIL T25: marker after [INST] was not ignored\n");
+            return false;
+        }
+        std::vector<int> p_only_after(4000, 100);
+        p_only_after[10] = kInst;
+        p_only_after[3000] = kSysEnd;
+        if (nc_head_split_pos(p_only_after.data(), (int)p_only_after.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: expected 0 when only marker is after [INST]\n");
+            return false;
+        }
+
+        // Short head (< 2048 -> 0; == 2048 -> 2048).
+        std::vector<int> p_short(3000, 100);
+        p_short[2046] = kSysEnd;
+        p_short[2100] = kInst;
+        if (nc_head_split_pos(p_short.data(), (int)p_short.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: short head (2047) should return 0\n");
+            return false;
+        }
+        std::vector<int> p_exact_min(3000, 100);
+        p_exact_min[2047] = kSysEnd;
+        p_exact_min[2100] = kInst;
+        if (nc_head_split_pos(p_exact_min.data(), (int)p_exact_min.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 2048) {
+            std::fprintf(stderr, "FAIL T25: exact min head (2048) mismatch\n");
+            return false;
+        }
+
+        // Multiple of checkpoint_every in [head - 1024, head].
+        std::vector<int> p_mult(30500, 100);
+        p_mult[kCkptEvery - 1] = kToolsEnd;  // head == 28672
+        p_mult[30000] = kInst;
+        if (nc_head_split_pos(p_mult.data(), (int)p_mult.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: head on checkpoint_every multiple should return 0\n");
+            return false;
+        }
+        std::fill(p_mult.begin(), p_mult.end(), 100);
+        p_mult[kCkptEvery + 1024 - 1] = kToolsEnd;  // head == 29696 (28672 in [head - 1024, head])
+        p_mult[30000] = kInst;
+        if (nc_head_split_pos(p_mult.data(), (int)p_mult.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != 0) {
+            std::fprintf(stderr, "FAIL T25: head within 1024 after multiple should return 0\n");
+            return false;
+        }
+        std::fill(p_mult.begin(), p_mult.end(), 100);
+        p_mult[kCkptEvery + 1025 - 1] = kToolsEnd;  // head == 29697 (1025 after multiple)
+        p_mult[30000] = kInst;
+        if (nc_head_split_pos(p_mult.data(), (int)p_mult.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != kCkptEvery + 1025) {
+            std::fprintf(stderr, "FAIL T25: head 1025 after multiple should be kept\n");
+            return false;
+        }
+        std::fill(p_mult.begin(), p_mult.end(), 100);
+        p_mult[kCkptEvery - 2] = kToolsEnd;  // head == 28671 (before multiple)
+        p_mult[30000] = kInst;
+        if (nc_head_split_pos(p_mult.data(), (int)p_mult.size(), 0, kSysEnd, kToolsEnd, kInst, kCkptEvery, kMinHead) != kCkptEvery - 1) {
+            std::fprintf(stderr, "FAIL T25: head before multiple should be kept\n");
+            return false;
+        }
+    }
+
+    // 2. Three splits in nc_build_prefill_slices.
+    {
+        const std::vector<NcImageSpan> no_imgs;
+        const auto s3 = nc_build_prefill_slices(100, no_imgs, 0, 60, 99, 25);
+        if (s3.size() != 4 ||
+            s3[0].start_pos != 0  || s3[0].len != 25 || !s3[0].checkpoint_after ||
+            s3[1].start_pos != 25 || s3[1].len != 35 || !s3[1].checkpoint_after ||
+            s3[2].start_pos != 60 || s3[2].len != 39 || !s3[2].checkpoint_after ||
+            s3[3].start_pos != 99 || s3[3].len != 1  ||  s3[3].checkpoint_after) {
+            std::fprintf(stderr, "FAIL T25: three splits slice layout mismatch (size=%zu)\n", s3.size());
+            return false;
+        }
+        const auto s3_dup = nc_build_prefill_slices(100, no_imgs, 0, 60, 99, 60);
+        if (s3_dup.size() != 3 ||
+            s3_dup[0].start_pos != 0  || s3_dup[0].len != 60 || !s3_dup[0].checkpoint_after ||
+            s3_dup[1].start_pos != 60 || s3_dup[1].len != 39 || !s3_dup[1].checkpoint_after ||
+            s3_dup[2].start_pos != 99 || s3_dup[2].len != 1  ||  s3_dup[2].checkpoint_after) {
+            std::fprintf(stderr, "FAIL T25: duplicate third split mismatch (size=%zu)\n", s3_dup.size());
+            return false;
+        }
+    }
+
+    // 3. Drop rule keeps the head checkpoint even when it has the smallest hole.
+    {
+        const std::vector<int> pos = {2500, 2600, 28672, 40000, 50000};
+        const std::vector<uint64_t> seq = {1, 2, 3, 4, 5};
+        // Without protection, idx 0 has hole 2600 vs idx 1 hole 26172.
+        if (nc_select_checkpoint_to_drop(pos, seq, 28672) != 0) {
+            std::fprintf(stderr, "FAIL T25: baseline drop rule should pick idx 0\n");
+            return false;
+        }
+        if (nc_select_checkpoint_to_drop(pos, seq, 28672, /*protected_idx=*/0) != 1) {
+            std::fprintf(stderr, "FAIL T25: drop rule dropped protected head checkpoint\n");
+            return false;
+        }
+        // Protected head must not count among the two newest others.
+        const std::vector<int> pos_new = {1400, 1500, 2500, 3000};
+        const std::vector<uint64_t> seq_new = {1, 2, 4, 3};
+        if (nc_select_checkpoint_to_drop(pos_new, seq_new, 0, /*protected_idx=*/2) != 0) {
+            std::fprintf(stderr, "FAIL T25: protected head counted among two newest others\n");
+            return false;
+        }
+        // Limit 4 with head + checkpoint_every + 2 newest must still pick a drop candidate.
+        const std::vector<int> pos4 = {2500, 28672, 35000, 40000};
+        const std::vector<uint64_t> seq4 = {1, 2, 3, 4};
+        if (nc_select_checkpoint_to_drop(pos4, seq4, 28672, /*protected_idx=*/0) != 2) {
+            std::fprintf(stderr, "FAIL T25: size-4 list with head + checkpoint_every failed to drop\n");
+            return false;
+        }
+    }
+
+    // 4. SSD filter keeps only the later head checkpoint and still keeps two newest others.
+    {
+        SeatsTempDirGuard dir{make_seats_temp_dir("t25")};
+        NcChatStoreConfig cfg;
+        cfg.chat_dir = dir.path;
+        cfg.fingerprint = "test_fp_25";
+        cfg.ram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+        cfg.ssd_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+        cfg.checkpoint_every = kCkptEvery;
+        cfg.min_tokens = 256;
+        cfg.min_ssd_delta = 4096;
+        cfg.min_seg_rows = 4096;
+        cfg.quiet = true;
+
+        NcChatStore store;
+        std::string err;
+        if (!store.init(cfg, err) || !store.ssd_active()) {
+            std::fprintf(stderr, "FAIL T25: store init failed: %s\n", err.c_str());
+            return false;
+        }
+
+        std::vector<int> toks = make_seq_tokens(5120, 7);
+        toks[511] = kSysEnd;     // earlier head marker (pos 512)
+        toks[1023] = kToolsEnd;  // later head marker before [INST] (pos 1024) - must be kept
+        toks[1100] = kInst;      // first [INST]
+        toks[2047] = kSysEnd;    // marker after [INST] (pos 2048) - must not hijack head
+        toks[3071] = 1000;       // other #1 (newest-1)
+        toks[5119] = 1001;       // other #2 (newest)
+
+        NcChatSaveInput in;
+        in.cur_pos = 5120;
+        in.tokens = toks;
+        in.new_trunk_seg = make_fake_segment(false, 0, 5120, 0x51);
+        in.tail = make_fake_tail(5120, 5120, 0x51);
+        in.checkpoints.push_back(make_fake_ckpt(512,  1, toks, 0x11));
+        in.checkpoints.push_back(make_fake_ckpt(1024, 2, toks, 0x22));
+        in.checkpoints.push_back(make_fake_ckpt(2048, 3, toks, 0x2a));
+        in.checkpoints.push_back(make_fake_ckpt(3072, 4, toks, 0x33));
+        in.checkpoints.push_back(make_fake_ckpt(5120, 5, toks, 0x44));
+        in.force_ssd = true;
+        const NcChatSaveResult r = store.save_chat(in);
+        store.wait_for_writes();
+        store.shutdown(5000);
+        if (!r.saved) {
+            std::fprintf(stderr, "FAIL T25: save_chat failed\n");
+            return false;
+        }
+
+        // Reopen from SSD only to verify filter_ssd_checkpoints result.
+        NcChatStore store2;
+        if (!store2.init(cfg, err) || !store2.ssd_active()) {
+            std::fprintf(stderr, "FAIL T25: store2 init failed: %s\n", err.c_str());
+            return false;
+        }
+        const std::vector<int> pref_512(toks.begin(), toks.begin() + 512);
+        const std::vector<int> pref_1024(toks.begin(), toks.begin() + 1024);
+        const std::vector<int> pref_3072(toks.begin(), toks.begin() + 3072);
+        if (store2.has_exact_prefix_checkpoint(pref_512)) {
+            std::fprintf(stderr, "FAIL T25: earlier head marker (512) should have been filtered on SSD\n");
+            store2.shutdown(5000);
+            return false;
+        }
+        if (!store2.has_exact_prefix_checkpoint(pref_1024)) {
+            std::fprintf(stderr, "FAIL T25: head checkpoint (1024) was dropped by SSD filter\n");
+            store2.shutdown(5000);
+            return false;
+        }
+        if (!store2.has_exact_prefix_checkpoint(pref_3072) || !store2.has_exact_prefix_checkpoint(toks)) {
+            std::fprintf(stderr, "FAIL T25: two newest non-head checkpoints (3072, 5120) must be kept on SSD\n");
+            store2.shutdown(5000);
+            return false;
+        }
+
+        std::vector<int> diverged(toks.begin(), toks.begin() + 2000);
+        diverged[1024] = toks[1024] + 1;
+        const auto m = store2.find_best_match(diverged.data(), (int)diverged.size(), false);
+        if (m.matched_pos != 1024) {
+            std::fprintf(stderr, "FAIL T25: expected mid-chat SSD match at 1024, got %d\n", m.matched_pos);
+            store2.shutdown(5000);
+            return false;
+        }
+        store2.shutdown(5000);
+    }
+
+    return true;
+}
+
+bool test_42_crc64_same_in_every_path() {
+    std::printf("[nc_seats_test] Test 42: Checksum is the same bit by bit, by table and with PCLMULQDQ...\n");
+    using namespace strata::nemochonk::chat_store_detail;
+    std::mt19937_64 rng(0x5EED123456789ABCULL);
+
+    // Lengths 0..300 at offsets 0..7 (covering unaligned starts and all tail remainders).
+    std::vector<uint8_t> small(320);
+    for (auto& b : small) b = (uint8_t)(rng() & 0xFFu);
+    for (size_t len = 0; len <= 300; ++len) {
+        for (size_t off = 0; off < 8; ++off) {
+            uint64_t ref = ~0ULL;  // bit by bit, straight from the polynomial
+            for (size_t i = 0; i < len; ++i) {
+                ref ^= small[off + i];
+                for (int b = 0; b < 8; ++b) ref = (ref >> 1) ^ ((ref & 1) ? 0xC96C5795D7870F42ULL : 0ULL);
+            }
+            ref ^= ~0ULL;
+            if (ref != crc64_ecma_table(small.data() + off, len)) return false;
+            const uint64_t got = crc64_ecma(small.data() + off, len);
+            if (ref != got) return false;
+        }
+    }
+
+    // Large random buffers at aligned and odd offsets.
+    const size_t big_sizes[] = {4096, 65537, 1000003, 4u * 1024u * 1024u + 19u};
+    const size_t offsets[]   = {0, 1, 3, 7, 13, 15};
+    std::vector<uint8_t> big(4u * 1024u * 1024u + 64u);
+    for (size_t i = 0; i < big.size(); i += 8) {
+        const uint64_t v = rng();
+        const size_t n = (big.size() - i < 8) ? (big.size() - i) : 8;
+        std::memcpy(big.data() + i, &v, n);
+    }
+    for (size_t sz : big_sizes) {
+        for (size_t off : offsets) {
+            const uint64_t ref = crc64_ecma_table(big.data() + off, sz);
+            const uint64_t got = crc64_ecma(big.data() + off, sz);
+            if (ref != got) return false;
+        }
+    }
+
+    // Streaming update with mixed small and large odd-sized chunks.
+    uint64_t state = 0xFFFFFFFFFFFFFFFFULL;
+    const size_t stream_len = 200003;
+    const size_t stream_off = 5;
+    size_t pos = 0;
+    const size_t chunks[] = {1, 7, 15, 16, 63, 64, 65, 127, 128, 129, 1021, 16387};
+    size_t ci = 0;
+    while (pos < stream_len) {
+        const size_t take = std::min(chunks[ci % (sizeof(chunks) / sizeof(chunks[0]))], stream_len - pos);
+        state = crc64_ecma_update(state, big.data() + stream_off + pos, take);
+        pos += take;
+        ++ci;
+    }
+    if ((state ^ 0xFFFFFFFFFFFFFFFFULL) != crc64_ecma_table(big.data() + stream_off, stream_len)) {
+        return false;
+    }
+    return true;
+}
+
+
+bool test_43_prefill_budget_time_share_and_cap() {
+    NcPrefillBudget b;
+    const int step_chunk = 2048;
+
+    // Initial cap is bounded around step_chunk / 3 (~682 rows).
+    const int cap0 = b.long_cap(step_chunk);
+    if (cap0 < 64 || cap0 > 700) {
+        std::fprintf(stderr, "[test_43] unexpected initial long_cap=%d\n", cap0);
+        return false;
+    }
+    if (b.long_paused(true) || b.long_paused(false)) {
+        std::fprintf(stderr, "[test_43] budget should not start paused\n");
+        return false;
+    }
+
+    // Simulate 6 long-read turns with fake pass time (240 + 0.42 * rows ms) and 12 ms decode steps.
+    double read_ms_total = 0.0;
+    double dec_ms_total = 0.0;
+    for (int turn = 0; turn < 6; ++turn) {
+        if (b.long_paused(true)) {
+            std::fprintf(stderr, "[test_43] turn %d unexpectedly paused\n", turn);
+            return false;
+        }
+        const int rows = b.long_cap(step_chunk);
+        const double r_ms = 240.0 + 0.42 * (double)rows;
+        b.on_long_read(rows, r_ms, step_chunk, /*has_writers=*/true);
+        read_ms_total += r_ms;
+        if (!b.long_paused(true)) {
+            std::fprintf(stderr, "[test_43] turn %d did not pause long reads after %.1f ms pass\n", turn, r_ms);
+            return false;
+        }
+        if (b.long_paused(false)) {
+            std::fprintf(stderr, "[test_43] should not pause when no writers exist\n");
+            return false;
+        }
+        int dec_steps = 0;
+        while (b.long_paused(true)) {
+            b.on_decode(12.0);
+            dec_ms_total += 12.0;
+            ++dec_steps;
+            if (dec_steps > 200) {
+                std::fprintf(stderr, "[test_43] decode debt did not drain\n");
+                return false;
+            }
+        }
+    }
+
+    // Cap should converge near ~600 rows (~500 ms pass) and read share <= ~50%.
+    const int tuned_cap = b.long_cap(step_chunk);
+    if (tuned_cap < 550 || tuned_cap > 680) {
+        std::fprintf(stderr, "[test_43] tuned_cap=%d out of expected [550, 680]\n", tuned_cap);
+        return false;
+    }
+    const double read_frac = read_ms_total / (read_ms_total + dec_ms_total);
+    if (read_frac > 0.51) {
+        std::fprintf(stderr, "[test_43] read share too high: %.3f\n", read_frac);
+        return false;
+    }
+
+    // Clearing writers drops debt immediately.
+    b.on_long_read(600, 492.0, step_chunk, true);
+    if (!b.long_paused(true)) return false;
+    b.on_no_writers();
+    if (b.long_paused(true)) return false;
+
+    std::printf("PASS test_43_prefill_budget_time_share_and_cap (cap=%d, read_frac=%.3f)\n",
+                tuned_cap, read_frac);
+    return true;
+}
+
+bool test_44_image_prepare_queue_newest_wins_and_priority() {
+    NcImageCache cache(64ull * 1024ull * 1024ull);
+    std::mutex g_mu;
+    std::condition_variable g_cv;
+    bool release_first = false;
+    bool first_entered = false;
+    std::vector<uint8_t> order;
+
+    auto make_bytes = [](uint8_t tag) { return std::vector<uint8_t>{tag, 1, 2, 3}; };
+    auto hash_of = [](const std::vector<uint8_t>& v) { return nc_sha256(v.data(), v.size()); };
+
+    NcImagePrepareQueue q(
+        cache,
+        [&](const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& out_bf16,
+            int& out_tokens, std::string& /*err*/, bool& /*bad_in*/) -> bool {
+            const uint8_t tag = (raw_len > 0) ? raw[0] : 0;
+            if (tag == 10) {
+                std::unique_lock<std::mutex> lk(g_mu);
+                first_entered = true;
+                g_cv.notify_all();
+                g_cv.wait(lk, [&]() { return release_first; });
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                order.push_back(tag);
+                g_cv.notify_all();
+            }
+            out_tokens = 4;
+            out_bf16.assign(4 * 8, (uint16_t)tag);
+            return true;
+        },
+        {},
+        /*max_prepare_queue=*/2);
+
+    bool full = false;
+    const auto b10 = make_bytes(10);
+    const auto b11 = make_bytes(11);
+    const auto b12 = make_bytes(12);
+    const auto b20 = make_bytes(20);
+    const auto b30 = make_bytes(30);
+    const auto b99 = make_bytes(99);
+
+    if (!q.submit_prepare(hash_of(b10), "screen", b10, full) || full) return false;
+    {
+        std::unique_lock<std::mutex> lk(g_mu);
+        g_cv.wait(lk, [&]() { return first_entered; });
+    }
+
+    // Newest-wins on stream "screen": b12 replaces waiting b11 in place.
+    if (!q.submit_prepare(hash_of(b11), "screen", b11, full) || full) return false;
+    if (!q.submit_prepare(hash_of(b12), "screen", b12, full) || full) return false;
+    if (q.pending_prepare_count() != 1) {
+        std::fprintf(stderr, "[test_44] expected 1 pending prepare after overwrite, got %zu\n",
+                     q.pending_prepare_count());
+        return false;
+    }
+
+    // Bounded queue (max=2): second stream fits, third stream rejected with out_full=true.
+    if (!q.submit_prepare(hash_of(b20), "cam", b20, full) || full) return false;
+    if (q.submit_prepare(hash_of(b30), "other", b30, full) || !full) {
+        std::fprintf(stderr, "[test_44] expected queue full on 3rd distinct stream\n");
+        return false;
+    }
+
+    // Chat-needed image preempts waiting prepared images b12 and b20.
+    auto chat_task = q.submit_chat(hash_of(b99), b99);
+
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        release_first = true;
+    }
+    g_cv.notify_all();
+
+    // Wait until all 4 encoded items (10, 99, 12, 20) finish.
+    {
+        std::unique_lock<std::mutex> lk(g_mu);
+        g_cv.wait(lk, [&]() { return order.size() >= 4; });
+    }
+    q.stop();
+
+    if (order.size() != 4 || order[0] != 10 || order[1] != 99 || order[2] != 12 || order[3] != 20) {
+        std::fprintf(stderr, "[test_44] unexpected encode order:");
+        for (uint8_t x : order) std::fprintf(stderr, " %u", (unsigned)x);
+        std::fprintf(stderr, "\n");
+        return false;
+    }
+    if (!chat_task->done || !chat_task->ok || !chat_task->img) return false;
+    if (cache.find(hash_of(b11)) != nullptr) {
+        std::fprintf(stderr, "[test_44] dropped frame b11 should not have been encoded\n");
+        return false;
+    }
+    if (cache.find(hash_of(b12)) == nullptr) return false;
+
+    std::printf("PASS test_44_image_prepare_queue_newest_wins_and_priority\n");
+    return true;
+}
+
+bool test_45_pre_image_split() {
+    constexpr int kEos = 2;
+    constexpr int kInstEnd = 4;
+    constexpr int kToolResEnd = 6;
+    constexpr int kSysEnd = 18;
+    constexpr int kAvailToolsEnd = 19;
+    constexpr int kThink = 35;
+    constexpr int kThinkEnd = 36;
+
+    // Build prompt: [text..kEos at 29] [user text 30..34] [image 35..74 (40 toks)] [kInstEnd at 75] [kThink 76] [kThinkEnd 77]
+    std::vector<int> prompt(78, 100);
+    prompt[29] = kEos;
+    for (int i = 35; i < 75; ++i) prompt[(size_t)i] = -500 - i;
+    prompt[75] = kInstEnd;
+    prompt[76] = kThink;
+    prompt[77] = kThinkEnd;
+
+    NcImageSpan sp;
+    sp.start_pos = 35;
+    sp.len = 40;
+    std::vector<NcImageSpan> spans = {sp};
+
+    const int split_pos = 76;  // right after [/INST], as nc_prefix_split_pos gives it
+    const int pre_img = nc_pre_image_split_pos(prompt.data(), (int)prompt.size(), spans, 0,
+                                               kEos, kInstEnd, kToolResEnd, kSysEnd, kAvailToolsEnd);
+    if (pre_img != 30) {
+        std::fprintf(stderr, "[test_45] unexpected pre_img split: %d (want 30)\n", pre_img);
+        return false;
+    }
+
+    const auto slices = nc_build_prefill_slices((int)prompt.size(), spans, 0, split_pos, 0, 0, pre_img);
+    bool has_pre_img_ckpt = false;
+    bool has_post_inst_ckpt = false;
+    for (const auto& s : slices) {
+        if (s.start_pos + s.len == 30 && s.checkpoint_after) has_pre_img_ckpt = true;
+        if (s.start_pos + s.len == split_pos && s.checkpoint_after) has_post_inst_ckpt = true;
+    }
+    if (!has_pre_img_ckpt || !has_post_inst_ckpt) {
+        std::fprintf(stderr, "[test_45] missing checkpoint_after (pre_img=%d, post_inst=%d)\n",
+                     (int)has_pre_img_ckpt, (int)has_post_inst_ckpt);
+        return false;
+    }
+
+    std::printf("PASS test_45_pre_image_split\n");
+    return true;
+}
+
+// The screen changed while (or after) a read-ahead read the old one: the real request must take over that slot
+// from the save point before the picture, also in a young chat. Other chats must not get it.
+static bool test_46_read_ahead_changed_picture_keeps_seat() {
+    using V = std::vector<int>;
+    auto cat = [](std::initializer_list<V> parts) { V v; for (const V& p : parts) v.insert(v.end(), p.begin(), p.end()); return v; };
+    auto txt = [](int n, int base) { V v; for (int i = 0; i < n; ++i) v.push_back(base + i); return v; };
+    auto pic = [](int id) { return V(30, -id); };                 // picture tokens are <= -2
+    const V I = {kNcTokInstEnd}, E = {kNcTokEos}, R = {kNcTokToolResultsEnd}, tail = txt(2, 9000);
+    const V q1 = cat({txt(40, 2000), I}), head = cat({q1, txt(3, 3000), E});
+    const int h = (int)head.size();
+    struct Shape { const char* name; V ra, real; std::vector<V> others; };
+    const std::vector<Shape> shapes = {
+        {"question", cat({head, txt(5, 4000), pic(70), txt(5, 5000), I, tail}), cat({head, txt(5, 4000), pic(80), txt(5, 5000), I, tail}),
+         {cat({q1, tail}),                                                                 // same first question
+          cat({q1, txt(3, 3500), E, txt(5, 4000), pic(80), txt(5, 5000), I, tail}),        // other reply
+          cat({head, txt(5, 4500), pic(80), txt(5, 5000), I, tail}),                       // other second question
+          cat({head, txt(5, 4500), I, tail})}},
+        {"picture in second result", cat({head, txt(5, 4000), R, pic(70), R, tail}), cat({head, txt(5, 4000), R, pic(80), R, tail}),
+         {cat({q1, txt(3, 3500), E, txt(5, 4000), R, pic(80), R, tail}), cat({head, txt(5, 4500), R, pic(80), R, tail})}},
+        {"text only", cat({head, txt(20, 4000), I, tail}), cat({head, txt(20, 4000), I, tail, {77}}),
+         {cat({head, txt(20, 4500), I, tail})}},
+        {"two tool results", cat({head, txt(5, 4000), pic(70), R, txt(9, 6000), R, tail}), cat({head, txt(5, 4000), pic(80), R, txt(9, 6000), R, tail}),
+         {cat({q1, txt(3, 3500), E, txt(5, 4000), pic(80), R, txt(9, 6000), R, tail})}},
+    };
+    for (const Shape& sh : shapes) {
+        const int n = (int)sh.ra.size();
+        auto cut = [&](int k) { return V(sh.ra.begin(), sh.ra.begin() + k); };
+        // inside the first turn, at its end, after the reply, before the picture, inside it, before the last token, finished
+        for (int pos : {30, 41, h, h + 3, h + 5, h + 15, n - 1, n}) {
+            std::vector<V> ck = {cut(20)};
+            for (int c : {41, h, n - 1}) if (c <= pos) ck.push_back(cut(c));
+            auto ckpts = [&] { return ck; };
+            NcSlotRouter router(2);
+            router.mark_busy(0, 1000);
+            router.mark_idle(0, pos, cut(pos), 1000, false, NcSlotRouter::read_ahead_turn_end(sh.ra, cut(pos)));
+            router.set_checkpoints(0, ck);
+            const int agr = NcSlotRouter::agreement(sh.ra, sh.real.data(), (int)sh.real.size());
+            const int want = pos <= agr ? pos : h;                // all of it, or back to before the last turn
+            const auto d = router.select_slot(sh.real.data(), (int)sh.real.size(), 2000);
+            if (!NcSlotRouter::should_stop_read_ahead(sh.ra, cut(pos), ckpts, sh.real) || d.slot_id != 0 ||
+                d.reason != NcRouteReason::PrefixMatch || d.matched_prefix != want) {
+                std::fprintf(stderr, "[test_46] %s pos %d: real request got slot %d prefix %d (want 0, %d)\n",
+                             sh.name, pos, d.slot_id, d.matched_prefix, want);
+                return false;
+            }
+            for (size_t k = 0; k < sh.others.size(); ++k) {
+                const V& o = sh.others[k];
+                // Up to the last reply the slot may hold only what both chats share; then it is free to reuse.
+                if (NcSlotRouter::should_stop_read_ahead(sh.ra, cut(pos), ckpts, o) ||
+                    (pos > h && router.select_slot(o.data(), (int)o.size(), 2000).slot_id != 1)) {
+                    std::fprintf(stderr, "[test_46] %s pos %d: other chat %zu took the slot\n", sh.name, pos, k);
+                    return false;
+                }
+            }
+        }
+    }
+    const V& ra = shapes[0].ra;
+    // Late read-ahead of an older turn: the slot already holds more and keeps its own turn end.
+    const V longer = cat({ra, txt(4, 7000), E, txt(4, 8000), I, tail});
+    if (NcSlotRouter::read_ahead_turn_end(ra, longer) != (int)longer.size() - 2) return false;
+    // Another question under the same system prompt does not stop a read-ahead inside its first turn.
+    const V part(q1.begin(), q1.begin() + 30), other_q = cat({txt(35, 2000), txt(5, 100), I});
+    if (NcSlotRouter::should_stop_read_ahead(q1, part, [&] { return std::vector<V>{part}; }, other_q)) {
+        std::fprintf(stderr, "[test_46] wrong stop rule for a first turn\n");
+        return false;
+    }
+    std::printf("PASS test_46_read_ahead_changed_picture_keeps_seat\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2243,6 +4053,23 @@ int main() {
     ok = test_39_think_limit_revisit_stages() && ok;
     ok = test_40_think_limit_revisit_sentence_start_and_split() && ok;
     ok = test_41_think_limit_revisit_without_budget() && ok;
+    ok = test_14_checkpoint_drop_rule() && ok;
+    ok = test_15_chat_store_incremental_sharing_and_branch() && ok;
+    ok = test_16_chat_store_budgets_and_eviction() && ok;
+    ok = test_17_chat_store_restart_corrupt_lock_deadline() && ok;
+    ok = test_18_chat_store_clamped_segment_ref() && ok;
+    ok = test_19_chat_store_ram_budget_no_over_evict() && ok;
+    ok = test_20_chat_store_overlapping_writes_same_chat() && ok;
+    ok = test_21_chat_store_find_during_write() && ok;
+    ok = test_22_chat_store_ram_evict_keeps_ssd_copy() && ok;
+    ok = test_23_chat_store_ssd_evict_keeps_ram_pinned_parts() && ok;
+    ok = test_24_prefill_slices_two_splits() && ok;
+    ok = test_25_head_checkpoint() && ok;
+    ok = test_42_crc64_same_in_every_path() && ok;
+    ok = test_43_prefill_budget_time_share_and_cap() && ok;
+    ok = test_44_image_prepare_queue_newest_wins_and_priority() && ok;
+    ok = test_45_pre_image_split() && ok;
+    ok = test_46_read_ahead_changed_picture_keeps_seat() && ok;
     if (!ok) {
         std::fprintf(stderr, "[nc_seats_test] FAILED\n");
         return 1;

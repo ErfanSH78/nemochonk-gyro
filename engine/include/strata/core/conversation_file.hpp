@@ -134,6 +134,13 @@ struct SessionStatus {
     bool published = false;
     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
     bool dir_flush_unsupported = false;
+    // read / inspect: true when the open failed specifically because the path does not exist
+    bool not_found = false;
+    // read / inspect: true when rejected because a field or file size exceeded caller SessionReadLimits
+    // (not file corruption: chained reads do not silently roll back or delete healthy segments on limit refusal)
+    bool limit_exceeded = false;
+    // payload checksum of a written or verified file (0 if not computed)
+    uint64_t payload_hash = 0;
 };
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
@@ -232,6 +239,13 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    // Streamed K/V (--conversation-spill-direct): called with each K/V layer as soon as it is parsed, and with what is
+    // parsed before it (`head`: geometry, layer range, cvec, live state, checkpoints; head.kv.size() is the file's layer
+    // count).  The layer's buffers are freed after the call, so the image never holds the whole K/V; the image read
+    // gets empty K/V layers.  false (with `why`) stops the read.  The RAM preflight (admit) is not asked then: one
+    // layer at a time is bounded by max_kv_bytes, the rest by max_state_bytes and max_checkpoints.  The payload hash is
+    // checked after the last layer: a caller that put a layer somewhere has to undo it when the read then fails.
+    std::function<bool(const SavedConversation& head, size_t layer, ConversationKv& kv, std::string& why)> on_kv_layer;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
@@ -249,5 +263,190 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).
 std::string session_free_space_dir(const std::string& path, bool windows_rules);
+
+// ---- Append segments and chained reads (base session file + delta segments) ----
+
+// Per-layer K/V metadata (no buffers): what a segment writer uses to compute unchanged prefixes, and what an
+// O(1)-RAM inspect reports.
+struct SessionKvMeta {
+    int format = 0;
+    int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    std::array<uint64_t, 5> sizes{};           // k, v, k_scale, v_scale, pooled
+    std::array<uint64_t, 5> patch_offsets{};   // segment only: byte offset patched per part (0 for base files)
+};
+
+// Per-checkpoint identity and chain origin (no running-state buffers).  Used for checkpoint deduplication in
+// segment v2 (referencing unchanged checkpoints stored in base or an earlier segment) and O(1)-RAM inspection.
+struct SessionCheckpointMeta {
+    bool is_ref = false;         // segment v2 inspect: true when stored as a reference rather than inline data
+    uint32_t source_seq = 0;     // 0 = base file, 1..N = segment seq holding the inline checkpoint bytes
+    uint32_t source_index = 0;   // 0-based index within source_seq's checkpoint array
+    uint64_t token_count = 0;    // checkpoint.ids.size()
+    uint64_t content_hash = 0;   // session_checkpoint_hash(checkpoint): XXH64 of (ids, imgs, gdn, ple, tails, dead, block_pos)
+    uint64_t state_bytes = 0;    // total bytes of ids + imgs + 5 running-state vectors (0 when unresolved ref)
+    uint64_t used = 0;           // checkpoint LRU stamp
+};
+
+// Lightweight summary of a base session file or segment file (no K/V buffers or running-state payloads).
+struct SessionFileSummary {
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool cvec = false;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
+    uint64_t payload_hash = 0;         // trailer payload checksum (parent_hash for the next segment)
+    uint64_t parent_hash = 0;          // segment only: previous file's payload_hash (0 for a base file)
+    uint32_t seq = 0;                  // 0 for a base file; 1, 2, ... for segments
+    uint32_t seg_version = 0;          // 0 for a base file; 1 (Part-2 inline-only) or 2 (Part-3 checkpoint refs)
+    uint64_t base_tokens = 0;          // segment only: live token count of the state this segment extends
+    uint64_t file_bytes = 0;
+    uint64_t state_bytes = 0;          // total bytes of live + inline checkpoint ids/imgs/state payloads
+    uint64_t live_state_bytes = 0;     // bytes of live ids/imgs/state payloads alone
+    ConversationCheckpoint live;       // ids and imgs only
+    std::vector<ConversationCheckpoint> checkpoints;   // ids and imgs only (empty ids/imgs for unresolved v2 refs)
+    std::vector<SessionCheckpointMeta> checkpoint_meta;
+    std::vector<SessionKvMeta> kv;
+};
+
+// Per-layer, per-part byte offset where an append segment starts patching: bytes [0, patch_offsets[p]) come from
+// the previous chain, and bytes [patch_offsets[p], new_size[p]) are written in this segment.
+struct SessionKvPatchPlan {
+    std::array<size_t, 5> patch_offsets{};
+};
+
+// Canonical 64-bit XXH64 hash of a checkpoint's content (ids, imgs, gdn, ple, tails, dead, block_pos — everything
+// serialized except the LRU stamp `used`).  Matches the exact wire byte stream hashed during O(1)-RAM inspect.
+uint64_t session_checkpoint_hash(const ConversationCheckpoint& c);
+// In-memory payload byte count of a checkpoint (ids + imgs + 5 state vectors), matching inspect state_bytes.
+uint64_t session_checkpoint_state_bytes(const ConversationCheckpoint& c);
+
+// Plans checkpoint deduplication for `next_checkpoints` against the predecessor chain's `prev_checkpoints` (ids/imgs
+// stubs) and `prev_meta` (origin + content_hash).  Uses precomputed `next_hashes` when supplied (must match
+// `next_checkpoints.size()`), otherwise computes `session_checkpoint_hash` once per checkpoint.  Outputs `plan_out`
+// (size == next_checkpoints.size()) with `is_ref = true` whenever a predecessor checkpoint has identical ids, imgs,
+// and content_hash; otherwise `is_ref = false` with `source_seq = next_seq`, `source_index = k`.
+void session_checkpoint_plan(const std::vector<ConversationCheckpoint>& prev_checkpoints,
+                             const std::vector<SessionCheckpointMeta>& prev_meta,
+                             uint32_t next_seq,
+                             const std::vector<ConversationCheckpoint>& next_checkpoints,
+                             std::vector<SessionCheckpointMeta>& plan_out,
+                             const std::vector<uint64_t>* next_hashes = nullptr);
+
+// Extracts per-layer K/V metadata from an in-memory conversation or a list of direct K/V sources.
+std::vector<SessionKvMeta> session_kv_meta_of(const SavedConversation& image);
+std::vector<SessionKvMeta> session_kv_meta_of(const std::vector<SessionKvSource>& sources);
+
+// Computes patch offsets for extending a snapshot of `prev_tokens` and `prev_kv` to `next` (or `sources` of
+// `next_tokens`).  Handles standard paged K/V formats, draft layers (rewriting the last cell when exact-aligned),
+// and KVarN formats (sealed 128-token groups; the partly filled last group and stage tail are rewritten).
+// Returns false when the target is not a compatible strictly-longer K/V extension (caller writes a full file instead).
+bool session_segment_plan(uint64_t prev_tokens, const std::vector<SessionKvMeta>& prev_kv,
+                          const SavedConversation& next, std::vector<SessionKvPatchPlan>& plan);
+bool session_segment_plan(uint64_t prev_tokens, const std::vector<SessionKvMeta>& prev_kv,
+                          uint64_t next_tokens, const std::vector<SessionKvSource>& sources,
+                          std::vector<SessionKvPatchPlan>& plan);
+
+// Exact on-disk byte size of the append segment session_segment_write would produce, or 0 if invalid/overflow.
+// When `ckpt_plan` is supplied, checkpoints marked `is_ref` are counted as 33-byte references instead of full data.
+uint64_t session_segment_size(const SavedConversation& image, const std::vector<SessionKvPatchPlan>& plan,
+                              const std::vector<SessionCheckpointMeta>* ckpt_plan = nullptr);
+uint64_t session_segment_size(const SavedConversation& meta, const std::vector<SessionKvSource>& sources,
+                              const std::vector<SessionKvPatchPlan>& plan,
+                              const std::vector<SessionCheckpointMeta>* ckpt_plan = nullptr);
+
+// Writes a delta segment file (v2) atomically (temporary file beside `path`, flush, rename; same guarantees as
+// session_file_write).  `parent_hash` binds the segment to its predecessor's payload checksum; `seq` is 1-based.
+// When `ckpt_plan` is supplied, checkpoints marked `is_ref` are written as compact references to their inline origin
+// instead of rewriting their running-state payloads.
+// The `SessionKvSource` overload reads ONLY bytes [patch_offsets[part], sizes[part]) from each source, never
+// transferring the unchanged prefix from the GPU.
+bool session_segment_write(const std::string& path, const SavedConversation& image,
+                           const std::vector<SessionKvPatchPlan>& plan, const SessionFileIdentity& id,
+                           uint64_t parent_hash, uint32_t seq, uint64_t base_tokens,
+                           size_t& bytes, std::string& error,
+                           const SessionWriteOptions& options = {}, SessionStatus* status = nullptr,
+                           const std::vector<SessionCheckpointMeta>* ckpt_plan = nullptr);
+bool session_segment_write(const std::string& path, const SavedConversation& meta,
+                           const std::vector<SessionKvSource>& sources,
+                           const std::vector<SessionKvPatchPlan>& plan, const SessionFileIdentity& id,
+                           uint64_t parent_hash, uint32_t seq, uint64_t base_tokens,
+                           size_t& bytes, std::string& error,
+                           const SessionWriteOptions& options = {}, SessionStatus* status = nullptr,
+                           const std::vector<SessionCheckpointMeta>* ckpt_plan = nullptr);
+
+// Validates a base session file in O(1) RAM (no K/V buffers or state payloads allocated).
+// When `verify_payload` is false, checks only header, identity, size, and trailer end marker/hash (80 bytes I/O;
+// `live`, `checkpoints`, and `kv` are not populated).  When true, streams and hashes the whole payload and populates
+// `summary` completely (including `checkpoint_meta` with `source_seq = 0`).
+bool session_file_inspect(const std::string& path, const SessionFileIdentity& id, SessionFileSummary& summary,
+                          std::string& error, bool verify_payload = true,
+                          const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
+
+// Validates a segment file (v1 or v2) in O(1) RAM (header, identity, `expected_parent_hash` when non-zero,
+// `expected_seq` when non-zero, size, structure, limits, full payload checksum, end marker) and populates `summary`.
+bool session_segment_inspect(const std::string& path, const SessionFileIdentity& id,
+                             uint64_t expected_parent_hash, uint32_t expected_seq,
+                             SessionFileSummary& summary, std::string& error,
+                             const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
+
+// Validates that segment summary `cur` is a compatible continuation of `prev` (matching geometry, layer range, cvec,
+// loop_key, token/image prefix consistency, and non-shrinking K/V layout).
+bool session_summary_continues(const SessionFileSummary& prev, const SessionFileSummary& cur, std::string& error);
+
+struct SessionChainReadOptions {
+    // When true, a missing, torn, or damaged segment stops chain playback at the previous valid segment (or the base
+    // file if segment 1 is damaged) instead of failing the read.
+    bool allow_tail_rollback = false;
+};
+
+struct SessionChainReadResult {
+    size_t bytes = 0;            // total bytes read across base and all applied segments
+    size_t used_segments = 0;    // count of segments applied (<= segment_paths.size())
+    uint64_t tail_hash = 0;      // payload checksum of the last applied file
+    std::vector<SessionKvMeta> kv;   // final per-layer K/V metadata (populated even when streamed via on_kv_layer)
+    std::vector<SessionCheckpointMeta> checkpoint_meta;   // resolved origin/hash metadata for the final checkpoints
+#ifdef STRATA_WITH_LOOP
+    // Under STRATA_WITH_LOOP: final loop_key of the chain.  When used_segments == 0, format v1 stores loop_key at
+    // the end of the base payload after all K/V layers, so callers of session_chain_read_layers should read loop_key
+    // from this field after the call returns true.
+    uint64_t loop_key = 0;
+#endif
+};
+
+// Layer-by-layer read of a base session file plus zero or more chained segment files.
+// Verifies all segments in O(1) RAM first (so a torn/damaged last segment is ignored before any callback runs when
+// `chain_opt.allow_tail_rollback` is set), calls `on_meta(meta, layer_count)` with everything except K/V, then calls
+// `on_layer(L, kv)` in order for L = 0 .. layer_count - 1 with each layer complete across base and all applied
+// segments.  Peak RAM stays about one layer plus metadata and small I/O buffers.  Verifies the base file's full
+// payload checksum and end marker before returning true.  If `on_meta` or `on_layer` returns false (caller
+// cancellation), returns false with `status->error == SessionError::none`.
+bool session_chain_read_layers(
+    const std::string& base_path,
+    const std::vector<std::string>& segment_paths,
+    const SessionFileIdentity& id,
+    const std::function<bool(SavedConversation&& meta, size_t layer_count)>& on_meta,
+    const std::function<bool(size_t layer_index, ConversationKv&& kv)>& on_layer,
+    std::string& error,
+    const SessionReadLimits& limits = {},
+    const SessionChainReadOptions& chain_opt = {},
+    SessionChainReadResult* result = nullptr,
+    SessionStatus* status = nullptr);
+
+// Reads a base session file plus zero or more chained segments into `image`.
+// When `limits.on_kv_layer` is set, assembles each layer from base + all valid segments and passes it to
+// `limits.on_kv_layer` one layer at a time (skipping `limits.admit`, freeing each layer right after the callback,
+// leaving `image.kv` as `layer_count` empty entries — matching session_file_read's streamed contract with peak RAM
+// about one layer).  Otherwise collects all layers into `image.kv`.  On failure `image` is unchanged.
+bool session_chain_read(
+    const std::string& base_path,
+    const std::vector<std::string>& segment_paths,
+    const SessionFileIdentity& id,
+    SavedConversation& image,
+    std::string& error,
+    const SessionReadLimits& limits = {},
+    const SessionChainReadOptions& chain_opt = {},
+    SessionChainReadResult* result = nullptr,
+    SessionStatus* status = nullptr);
 
 } // namespace strata::core

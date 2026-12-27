@@ -106,6 +106,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -2014,7 +2015,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
+    const bool dev_hits = device_hits_active();   // (batch windows too: device_hits_ needs STRATA_VERIFY_DEVICE_HITS=1)
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -3200,6 +3201,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             rg.map[rg.ng] = sx.map;
                             rg.slots[rg.ng] = qsa_attn_pools(sx);
                             rg.host[rg.ng] = sx.host;
+                            if (sx.kv_kvarn) rg.vram_kvarn[rg.ng] = qsa_kvarn_vram_hostpools(sx);
                             rg.fmt[rg.ng] = qsa_kv_format(sx);
                             rg.first[rg.ng] = first - tb;
                             rg.ntok[rg.ng] = ntok;
@@ -3440,8 +3442,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                    strata::kernels::fwht256_inplace_pair_cuda(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+#else
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+#endif
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
@@ -3449,6 +3455,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
+                bool appended_kvarn_groups = false;
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && !g_no_batch_kv
 #if defined(STRATA_USE_HIP)
@@ -3502,8 +3509,45 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         appended_q8_groups = true;
                     }
                 }
+                if (!appended_q8_groups && batch_rec_ && !g_no_batch_kv && te - tb <= kKvKvarnMaxGroups) {
+                    KvKvarnAppendGroups kg{};
+                    bool ok = true;
+                    for (int t = tb; t < te && ok;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        for (int j = 0; j < kg.ng; ++j)
+                            if (brow_[tb + kg.group[j].first] == brow_[first]) ok = false;
+                        const auto& sx = slot_ss(first).qsa_states[qi];
+                        if (!ok || !sx.kv_kvarn || !sx.kvarn_meta || !sx.k_kvarn_stage || !sx.v_kvarn_stage) {
+                            ok = false;
+                            break;
+                        }
+                        for (int j = 0; j < kg.ng; ++j)
+                            if (kg.group[j].page_table == sx.page_table || kg.group[j].kvarn_meta == sx.kvarn_meta ||
+                                kg.group[j].k_stage == sx.k_kvarn_stage || kg.group[j].v_stage == sx.v_kvarn_stage)
+                                ok = false;
+                        if (!ok) break;
+                        auto& gr = kg.group[kg.ng++];
+                        gr.vram = qsa_kvarn_vram(sx);
+                        gr.host = kv_kvarn_ptrs(sx.host);
+                        gr.grp_meta = sx.kvarn_grp_meta;
+                        gr.k_stage = sx.k_kvarn_stage;
+                        gr.v_stage = sx.v_kvarn_stage;
+                        gr.kvarn_meta = sx.kvarn_meta;
+                        gr.page_table = sx.page_table;
+                        gr.first = first - tb;
+                        gr.ntok = t - first;
+                        gr.k_bits = (uint8_t) sx.kv_kvarn_k_bits;
+                        gr.v_bits = (uint8_t) sx.kv_kvarn_v_bits;
+                    }
+                    if (ok && kg.ng > 0) {
+                        kv_kvarn_append_groups(kg, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD,
+                                               vcur_ + tb * NKV * HD, te - tb, s, cs);
+                        appended_kvarn_groups = true;
+                    }
+                }
 #endif
-                if (appended_q8_groups) {
+                if (appended_q8_groups || appended_kvarn_groups) {
                     // Already appended all slot runs in one launch.
                 } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
@@ -3519,6 +3563,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
+                    } else if (st.kv_kvarn) {
+                        kv_kvarn_append_steps(qsa_kvarn_vram(st), st.kvarn_grp_meta, st.k_kvarn_stage, st.v_kvarn_stage,
+                                              st.kvarn_meta, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
+                                              st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, cs,
+                                              kv_kvarn_ptrs(st.host));
                     } else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
@@ -3552,6 +3601,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
                                               mirror ? &hv : nullptr);
                         }
+                    } else if (st.kv_kvarn) {
+                        if (m > 1)
+                            kv_kvarn_append_steps(qsa_kvarn_vram(st), st.kvarn_grp_meta, st.k_kvarn_stage, st.v_kvarn_stage,
+                                                  st.kvarn_meta, st.page_table, step_t, kStepCount, m, kc, vc,
+                                                  st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, cs,
+                                                  kv_kvarn_ptrs(st.host));
+                        else
+                            kv_kvarn_append_step(qsa_kvarn_vram(st), st.kvarn_grp_meta, st.k_kvarn_stage, st.v_kvarn_stage,
+                                                 st.kvarn_meta, st.page_table, step_t, kc, vc,
+                                                 st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, cs,
+                                                 kv_kvarn_ptrs(st.host));
                     } else if (st.kv_q4) {
                         if (m > 1) kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
                         else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);
@@ -6349,7 +6409,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.device_hits_only = device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this

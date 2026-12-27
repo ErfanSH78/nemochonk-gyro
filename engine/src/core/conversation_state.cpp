@@ -955,6 +955,55 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     return ConversationRestore::restored;
 }
 
+namespace {
+// what conversation_snapshot_validate checks of an image, its K/V layers' contents aside
+bool stream_head_ok(const SavedConversation& head, const SessionState& ss, const ModelGeometry& g, const QsaState* draft,
+                    std::string& error) {
+    if (!head.stage_images.empty() || !head.live.stage_parts.empty())
+        return fail(error, "a layer split's image streamed into a single session");
+    if (head.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
+    if (head.layer_lo != ss.layer_lo || head.layer_hi != ss.layer_hi) return fail(error, "snapshot from another session layer range");
+#ifdef STRATA_WITH_LOOP
+    const ConversationView view{head.live.ids, head.live.imgs, head.checkpoints, head.cvec, head.loop_key};
+#else
+    const ConversationView view{head.live.ids, head.live.imgs, head.checkpoints, head.cvec};
+#endif
+    if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(head.live, ss, g, error)) return false;
+    if (head.kv.size() != owned_qsa(ss) + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
+    return true;
+}
+} // namespace
+
+bool ConversationKvStream::layer(const SavedConversation& head, size_t j, ConversationKv& kv, std::string& error) {
+    if (j != seen) return fail(error, "K/V layers out of order");
+    if (j == 0) {
+        if (!stream_head_ok(head, session, g, draft, error)) return false;
+        conversation_checkpoint_join(nullptr);   // (no copy of an earlier park or checkpoint still reads the session)
+        conversation_park_join();
+        if (!sync(error)) return false;
+    }
+    const size_t layers = owned_qsa(session);
+    const bool main = j < layers;
+    if (!main && (!draft || j != layers)) return fail(error, "invalid K/V layer count");
+    const QsaState& st = main ? owned(session, j) : *draft;
+    const int64_t upto = (int64_t) head.live.ids.size();
+    if (!conversation_kv_validate(kv, st, g, upto, main, error)) return false;
+    touched = true;
+    if (!conversation_kv_restore(kv, st, g, upto, main, error)) { copy_failed = true; return false; }
+    ++seen;
+    return true;
+}
+
+ConversationRestore ConversationKvStream::finish(const SavedConversation& head, std::string& error) {
+    if (seen == 0 && !stream_head_ok(head, session, g, draft, error)) return ConversationRestore::invalid;
+    if (seen != owned_qsa(session) + (draft ? 1 : 0)) {
+        fail(error, "K/V layers missing");
+        return touched ? ConversationRestore::transfer_failed : ConversationRestore::invalid;
+    }
+    if (!conversation_checkpoint_restore(head.live, session, g, error)) return ConversationRestore::transfer_failed;
+    return ConversationRestore::restored;
+}
+
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState& draft, std::string& error) {

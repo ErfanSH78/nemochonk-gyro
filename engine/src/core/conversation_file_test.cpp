@@ -16,7 +16,15 @@
 #include <new>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -818,6 +826,1072 @@ int main() {
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
 #endif
+
+    // ---- Append segments, SessionKvSource, streamed on_kv_layer, and KVarN ----
+    {
+        auto make_paged = [](size_t tokens, int n_layers, int64_t page_size, int64_t heads, int64_t head_dim,
+                             uint8_t state_seed) {
+            SavedConversation s;
+            for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(200 + i);
+            s.layer_lo = 0; s.layer_hi = n_layers;
+            s.cvec = true;
+            s.live = checkpoint(tokens, state_seed);
+            s.live.imgs = {{5, 0xaaaa111122223333ull}};
+            if (tokens > 500) s.live.imgs.push_back({500, 0xbbbb444455556666ull});
+            s.checkpoints.push_back(checkpoint(tokens > 100 ? tokens - 50 : tokens / 2, uint8_t(state_seed + 50)));
+            const int64_t cells = ((int64_t(tokens) + page_size - 1) / page_size) * page_size;
+            const int64_t pages = cells / page_size;
+            const int64_t idx_block = 4, idx_dim = 128;
+            const int64_t pooled_rows = tokens > 0 ? int64_t(tokens) / idx_block + 1 : 0;
+
+            auto fill_paged = [&](ConversationBuffer& buf, int64_t row_bytes, uint8_t tag) {
+                const size_t total = (size_t) (pages * heads * page_size * row_bytes);
+                buf.resize(total);
+                buf.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                    for (size_t i = 0; i < n; ++i) {
+                        const size_t pos = at + i;
+                        const size_t byte_in_cell = pos % (size_t) row_bytes;
+                        const size_t cell_idx_flat = pos / (size_t) row_bytes;
+                        const size_t cell_in_page = cell_idx_flat % (size_t) page_size;
+                        const size_t hp = cell_idx_flat / (size_t) page_size;
+                        const size_t h = hp % (size_t) heads;
+                        const size_t pg = hp / (size_t) heads;
+                        const size_t tok = pg * (size_t) page_size + cell_in_page;
+                        if (tok < tokens) {
+                            p[i] = uint8_t((tok * 37u + h * 17u + byte_in_cell * 7u + tag) & 0xffu);
+                        } else {
+                            p[i] = uint8_t(0xEEu ^ tag);
+                        }
+                    }
+                    return true;
+                });
+            };
+
+            for (int L = 0; L < n_layers; ++L) {
+                ConversationKv kv;
+                const int kind = (L == n_layers - 1 && n_layers >= 4) ? 0 : (L % 3) + 1;
+                kv.format = kind;
+                kv.cells = cells; kv.heads = heads; kv.head_dim = head_dim;
+                kv.page_size = page_size;
+                kv.pooled_rows = kind == 0 ? 0 : pooled_rows;
+                kv.idx_dim = idx_dim;   // real engine always sets idx_dim = g.idx_key_dim > 0 even for draft layers
+                const uint8_t ltag = uint8_t(L * 19 + 3);
+                if (kind == 1) {
+                    fill_paged(kv.k, head_dim, ltag);
+                    fill_paged(kv.v, head_dim, uint8_t(ltag + 1));
+                    fill_paged(kv.k_scale, (head_dim / 64) * 2, uint8_t(ltag + 2));
+                    fill_paged(kv.v_scale, (head_dim / 64) * 2, uint8_t(ltag + 3));
+                } else if (kind == 2) {
+                    const int64_t q4 = (head_dim / 32) * 18;
+                    fill_paged(kv.k, q4, ltag);
+                    fill_paged(kv.v, q4, uint8_t(ltag + 1));
+                } else if (kind == 3) {
+                    const int64_t q4 = (head_dim / 32) * 18;
+                    fill_paged(kv.k, head_dim, ltag);
+                    fill_paged(kv.v, q4, uint8_t(ltag + 1));
+                    fill_paged(kv.k_scale, (head_dim / 64) * 2, uint8_t(ltag + 2));
+                } else {
+                    fill_paged(kv.k, head_dim * 2, ltag);
+                    fill_paged(kv.v, head_dim * 2, uint8_t(ltag + 1));
+                }
+                if (kv.pooled_rows > 0) {
+                    const size_t row_b = (size_t) idx_dim * 4;
+                    const size_t total = (size_t) kv.pooled_rows * row_b;
+                    kv.pooled.resize(total);
+                    kv.pooled.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                        for (size_t i = 0; i < n; ++i) {
+                            const size_t pos = at + i;
+                            const size_t row = pos / row_b;
+                            const size_t col = pos % row_b;
+                            const size_t salt = (row + 1 == (size_t) kv.pooled_rows) ? tokens : row * 53u;
+                            p[i] = uint8_t((salt + col * 13u + ltag) & 0xffu);
+                        }
+                        return true;
+                    });
+                }
+                s.kv.push_back(std::move(kv));
+            }
+            return s;
+        };
+
+        // Helper: wrap a SavedConversation's K/V as SessionKvSources and track every (layer, part, offset, len) read
+        struct ReadSpan { size_t layer, part, offset, len; };
+        auto make_sources_of = [](const SavedConversation& conv, std::vector<ReadSpan>& log) {
+            std::vector<SessionKvSource> srcs(conv.kv.size());
+            for (size_t L = 0; L < conv.kv.size(); ++L) {
+                const auto& k = conv.kv[L];
+                auto& s = srcs[L];
+                s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
+                s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
+                s.sizes = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+                s.read = [&conv, &log, L](size_t part, size_t off, void* dst, size_t n) {
+                    log.push_back({L, part, off, n});
+                    const auto& kv = conv.kv[L];
+                    const ConversationBuffer* parts[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+                    if (part >= 5 || off > parts[part]->size() || n > parts[part]->size() - off) return false;
+                    uint8_t* out = static_cast<uint8_t*>(dst);
+                    size_t copied = 0;
+                    parts[part]->visit(off, n, [&](const uint8_t* p, size_t c, size_t) {
+                        std::memcpy(out + copied, p, c);
+                        copied += c;
+                        return true;
+                    });
+                    return copied == n;
+                };
+                s.error = [] { return std::string("source read error"); };
+            }
+            return srcs;
+        };
+
+        // 1. Base + 3 appends (mid-page, same-page, exact-page-boundary, cross-page) byte-identical to full write
+        const SavedConversation c0 = make_paged(1000, 4, 64, 2, 256, 1);
+        const SavedConversation c1 = make_paged(1015, 4, 64, 2, 256, 2);
+        const SavedConversation c2 = make_paged(1024, 4, 64, 2, 256, 3);
+        const SavedConversation c3 = make_paged(1100, 4, 64, 2, 256, 4);
+
+        const fs::path base_p = dir / "chain-base.session";
+        const fs::path seg1_p = dir / "chain-base.seg1";
+        const fs::path seg2_p = dir / "chain-base.seg2";
+        const fs::path seg3_p = dir / "chain-base.seg3";
+        const fs::path full_p = dir / "chain-full.session";
+        SessionStatus st0, st1, st2, st3;
+        size_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, bf = 0;
+        check(session_file_write(base_p.string(), c0, id, b0, error, {}, &st0) && st0.payload_hash != 0, "chain: write base");
+        std::vector<SessionKvPatchPlan> p1, p2, p3;
+        check(session_segment_plan(c0.live.ids.size(), session_kv_meta_of(c0), c1, p1), "chain: plan seg1");
+        check(session_segment_write(seg1_p.string(), c1, p1, id, st0.payload_hash, 1, c0.live.ids.size(), b1, error, {}, &st1), "chain: write seg1");
+        check(b1 == session_segment_size(c1, p1), "chain: seg1 size matches exact sizing");
+        check(session_segment_plan(c1.live.ids.size(), session_kv_meta_of(c1), c2, p2), "chain: plan seg2");
+        check(session_segment_write(seg2_p.string(), c2, p2, id, st1.payload_hash, 2, c1.live.ids.size(), b2, error, {}, &st2), "chain: write seg2");
+        check(session_segment_plan(c2.live.ids.size(), session_kv_meta_of(c2), c3, p3), "chain: plan seg3");
+        // Verify draft layer (L=3, pooled_rows==0 && sizes[4]==0, idx_dim>0) at exact page boundary 1024 rewrites last page [960..1024)
+        check(p3[3].patch_offsets[0] == (size_t) (960 * 2 * 256 * 2) &&
+              p3[0].patch_offsets[0] == (size_t) (1024 * 2 * 256),
+              "chain: draft layer (idx_dim > 0) refreshes final page at exact boundary while main layer keeps all 1024 cells");
+        check(session_segment_write(seg3_p.string(), c3, p3, id, st2.payload_hash, 3, c2.live.ids.size(), b3, error, {}, &st3), "chain: write seg3");
+        check(session_file_write(full_p.string(), c3, id, bf, error), "chain: write full final");
+
+        SavedConversation from_chain, from_full;
+        size_t rf = 0;
+        SessionChainReadResult cres;
+        check(session_file_read(full_p.string(), id, from_full, rf, error), "chain: read full");
+        check(session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), seg3_p.string()},
+                                 id, from_chain, error, {}, {}, &cres), "chain: read base+3 segments");
+        check(cres.used_segments == 3 && cres.tail_hash == st3.payload_hash && cres.bytes == b0 + b1 + b2 + b3 &&
+              cres.kv.size() == c3.kv.size(), "chain: read result accounts for base, 3 segments, and kv metadata");
+        check(same(from_chain, from_full) && same(from_chain, c3),
+              "chain: base+3 appends byte-identical to full write across INT8, Q4_0, K8V4, FP16, and pooled");
+        const fs::path reser_p = dir / "chain-reser.session";
+        size_t br = 0;
+        check(session_file_write(reser_p.string(), from_chain, id, br, error) && slurp(reser_p) == slurp(full_p),
+              "chain: re-serialized chain output is byte-for-byte identical to full file");
+
+        // 2. SessionKvSource segment write: reads ONLY [patch_offset, new_size) from source, byte-identical to SavedConversation
+        {
+            const SavedConversation big0 = make_paged(10000, 4, 64, 2, 256, 10);
+            const SavedConversation big1 = make_paged(10100, 4, 64, 2, 256, 11);   // +1% tokens
+            std::vector<ReadSpan> reads;
+            const auto srcs = make_sources_of(big1, reads);
+            SavedConversation big1_meta = big1;
+            big1_meta.kv.clear();
+            std::vector<SessionKvPatchPlan> bp_mem, bp_src;
+            check(session_segment_plan(big0.live.ids.size(), session_kv_meta_of(big0), big1, bp_mem) &&
+                  session_segment_plan(big0.live.ids.size(), session_kv_meta_of(big0), big1.live.ids.size(), srcs, bp_src),
+                  "src-seg: plans succeed");
+            bool same_plans = bp_mem.size() == bp_src.size();
+            for (size_t L = 0; same_plans && L < bp_mem.size(); ++L)
+                same_plans = bp_mem[L].patch_offsets == bp_src[L].patch_offsets;
+            check(same_plans && session_segment_size(big1, bp_mem) == session_segment_size(big1_meta, srcs, bp_src),
+                  "src-seg: SessionKvSource plan and sizing match SavedConversation");
+
+            const fs::path p_full = dir / "big-full.session", p_seg_mem = dir / "big-mem.seg1", p_seg_src = dir / "big-src.seg1";
+            const fs::path p_base = dir / "big-base.session";
+            size_t full_sz = 0, seg_mem_sz = 0, seg_src_sz = 0, base_sz = 0;
+            SessionStatus base_st, src_st;
+            check(session_file_write(p_base.string(), big0, id, base_sz, error, {}, &base_st) &&
+                  session_file_write(p_full.string(), big1, id, full_sz, error) &&
+                  session_segment_write(p_seg_mem.string(), big1, bp_mem, id, base_st.payload_hash, 1, big0.live.ids.size(), seg_mem_sz, error),
+                  "src-seg: write base, full, and mem segment");
+            reads.clear();
+            check(session_segment_write(p_seg_src.string(), big1_meta, srcs, bp_src, id, base_st.payload_hash, 1,
+                                        big0.live.ids.size(), seg_src_sz, error, {}, &src_st),
+                  "src-seg: write source segment");
+            check(seg_src_sz == seg_mem_sz && slurp(p_seg_src) == slurp(p_seg_mem),
+                  "src-seg: source segment is byte-identical to memory segment");
+            check(seg_src_sz * 20 < full_sz, "src-seg: 1% growth append writes < 5% of full file bytes");
+            // Verify source.read NEVER touched bytes below patch_offsets[part] and read ONLY the delta!
+            bool only_delta_read = !reads.empty();
+            size_t total_src_read = 0, expected_delta_read = 0, total_full_kv = 0;
+            for (const auto& sp : reads) {
+                if (sp.offset < bp_src[sp.layer].patch_offsets[sp.part]) only_delta_read = false;
+                total_src_read += sp.len;
+            }
+            for (size_t L = 0; L < srcs.size(); ++L)
+                for (size_t p = 0; p < 5; ++p) {
+                    total_full_kv += srcs[L].sizes[p];
+                    expected_delta_read += srcs[L].sizes[p] - bp_src[L].patch_offsets[p];
+                }
+            check(only_delta_read && total_src_read == expected_delta_read && total_src_read * 20 < total_full_kv,
+                  "src-seg: source.read never reads below patch_offset and transfers < 5% of K/V");
+            SavedConversation back;
+            check(session_chain_read(p_base.string(), {p_seg_src.string()}, id, back, error) && same(back, big1),
+                  "src-seg: chain read-back is byte-identical to big1");
+        }
+
+        // 3. Streamed session_chain_read with limits.on_kv_layer: base + 3 segments, ~1-layer peak RAM, refusal, rollback, base damage
+        {
+            constexpr int kLayers = 16;
+            const SavedConversation l0 = make_paged(1000, kLayers, 64, 4, 256, 21);
+            const SavedConversation l1 = make_paged(1020, kLayers, 64, 4, 256, 22);
+            const SavedConversation l2 = make_paged(1050, kLayers, 64, 4, 256, 23);
+            const SavedConversation l3 = make_paged(1100, kLayers, 64, 4, 256, 24);
+            const fs::path lb = dir / "layers.session";
+            const fs::path ls1 = dir / "layers.seg1", ls2 = dir / "layers.seg2", ls3 = dir / "layers.seg3";
+            SessionStatus lst0, lst1, lst2, lst3;
+            size_t lb0 = 0, lb1 = 0, lb2 = 0, lb3 = 0;
+            check(session_file_write(lb.string(), l0, id, lb0, error, {}, &lst0), "layers: write base");
+            std::vector<SessionKvPatchPlan> lp1, lp2, lp3;
+            check(session_segment_plan(l0.live.ids.size(), session_kv_meta_of(l0), l1, lp1) &&
+                  session_segment_write(ls1.string(), l1, lp1, id, lst0.payload_hash, 1, l0.live.ids.size(), lb1, error, {}, &lst1), "layers: write seg1");
+            check(session_segment_plan(l1.live.ids.size(), session_kv_meta_of(l1), l2, lp2) &&
+                  session_segment_write(ls2.string(), l2, lp2, id, lst1.payload_hash, 2, l1.live.ids.size(), lb2, error, {}, &lst2), "layers: write seg2");
+            check(session_segment_plan(l2.live.ids.size(), session_kv_meta_of(l2), l3, lp3) &&
+                  session_segment_write(ls3.string(), l3, lp3, id, lst2.payload_hash, 3, l2.live.ids.size(), lb3, error, {}, &lst3), "layers: write seg3");
+
+            size_t total_kv_bytes = 0, max_one_layer_bytes = 0;
+            for (const auto& kv : l3.kv) {
+                const size_t kb = kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size() + kv.pooled.size();
+                total_kv_bytes += kb;
+                max_one_layer_bytes = std::max(max_one_layer_bytes, kb);
+            }
+            check(total_kv_bytes > (24u << 20) && max_one_layer_bytes < (6u << 20), "layers: total >> one layer");
+
+            struct TestPoolOs final : SegmentPoolOs {
+                void* reserve(size_t bytes) override { return std::malloc(bytes); }
+                void unreserve(void* base, size_t) override { std::free(base); }
+                bool commit(void*, size_t) override { return true; }
+                bool populate(void*, size_t) override { return true; }
+                void release(void*, size_t) override {}
+            } test_os;
+            SegmentPool pool(test_os, size_t(8) << 20);
+            check(pool.active() && segment_pool_install(&pool), "stream-chain: install 8 MiB segment pool");
+
+            size_t seen_count = 0, peak_live = 0;
+            bool exact_stream = true;
+            SessionReadLimits slim;
+            slim.admit = [](uint64_t, std::string& w) { w = "whole-file admit should be skipped"; return false; };
+            slim.on_kv_layer = [&](const SavedConversation& head, size_t L, ConversationKv& kv, std::string&) {
+                peak_live = std::max(peak_live, pool.live_requested());
+                const auto& want = l3.kv[L];
+                exact_stream = exact_stream && L == seen_count && head.kv.size() == kLayers &&
+                               same_checkpoint(head.live, l3.live) &&
+                               kv.format == want.format && kv.cells == want.cells &&
+                               kv.pooled_rows == want.pooled_rows &&
+                               kv.k == want.k && kv.v == want.v &&
+                               kv.k_scale == want.k_scale && kv.v_scale == want.v_scale && kv.pooled == want.pooled;
+                ++seen_count;
+                return true;
+            };
+            SavedConversation streamed_head;
+            SessionChainReadResult sres;
+            const bool sok = session_chain_read(lb.string(), {ls1.string(), ls2.string(), ls3.string()}, id,
+                                                streamed_head, error, slim, {}, &sres);
+            segment_pool_uninstall_for_test();
+            check(sok && exact_stream && seen_count == kLayers && sres.used_segments == 3 && sres.kv.size() == kLayers,
+                  "stream-chain: on_kv_layer receives all 16 assembled layers in order, skipping whole-file admit");
+            check(streamed_head.kv.size() == kLayers && streamed_head.kv[0].bytes() == 0 && streamed_head.kv[15].bytes() == 0 &&
+                  same_checkpoint(streamed_head.live, l3.live),
+                  "stream-chain: returned image keeps head metadata and empty K/V layers");
+            check(pool.hits() > 0 && pool.misses() == 0 && peak_live <= max_one_layer_bytes + (64u << 10) &&
+                  peak_live < total_kv_bytes / 6,
+                  "stream-chain: peak live K/V RAM stayed at about one layer through an 8 MiB pool");
+
+            // Refusal in on_kv_layer stops immediately with SessionError::invalid and caller reason
+            {
+                std::vector<size_t> seen;
+                SessionReadLimits rlim;
+                rlim.on_kv_layer = [&](const SavedConversation&, size_t L, ConversationKv&, std::string& w) {
+                    seen.push_back(L);
+                    if (L == 2) { w = "gpu oom"; return false; }
+                    return true;
+                };
+                SavedConversation untouched;
+                SessionStatus rst;
+                check(!session_chain_read(lb.string(), {ls1.string(), ls2.string(), ls3.string()}, id,
+                                          untouched, error, rlim, {}, nullptr, &rst) &&
+                      rst.error == SessionError::invalid && seen == std::vector<size_t>({0, 1, 2}) &&
+                      error.find("gpu oom") != std::string::npos && untouched.live.ids.empty(),
+                      "stream-chain: refused layer stops immediately with caller reason and leaves image untouched");
+            }
+
+            // Torn tail segment rolls back BEFORE on_kv_layer is ever invoked, delivering l2 cleanly once
+            {
+                const fs::path torn3 = dir / "layers-torn.seg3";
+                const auto s3b = slurp(ls3);
+                spit(torn3, std::vector<char>(s3b.begin(), s3b.begin() + (std::ptrdiff_t) (s3b.size() / 2)));
+                size_t rb_seen = 0;
+                bool rb_match = true;
+                SessionReadLimits rblim;
+                rblim.on_kv_layer = [&](const SavedConversation& head, size_t L, ConversationKv& kv, std::string&) {
+                    const auto& want = l2.kv[L];
+                    rb_match = rb_match && L == rb_seen && head.live.ids == l2.live.ids &&
+                               kv.k == want.k && kv.v == want.v && kv.k_scale == want.k_scale &&
+                               kv.v_scale == want.v_scale && kv.pooled == want.pooled;
+                    ++rb_seen;
+                    return true;
+                };
+                SavedConversation rb_head;
+                SessionChainReadResult rbres;
+                check(session_chain_read(lb.string(), {ls1.string(), ls2.string(), torn3.string()}, id,
+                                         rb_head, error, rblim, SessionChainReadOptions{true}, &rbres) &&
+                      rbres.used_segments == 2 && rb_seen == kLayers && rb_match && rb_head.live.ids == l2.live.ids,
+                      "stream-chain: torn seg3 rolls back before on_kv_layer and streams l2 in one clean pass");
+            }
+
+            // Damaged base K/V payload: fails at Step 8 payload checksum after delivering layers
+            {
+                const fs::path dmg_base = dir / "layers-dmg.session";
+                auto bb = slurp(lb);
+                bb[bb.size() - 64] ^= 0x5a;   // flip inside last K/V layer of base (header & trailer hash untouched)
+                spit(dmg_base, bb);
+                size_t dmg_seen = 0;
+                SessionReadLimits dlim;
+                dlim.on_kv_layer = [&](const SavedConversation&, size_t, ConversationKv&, std::string&) {
+                    ++dmg_seen;
+                    return true;
+                };
+                SavedConversation dmg_head;
+                check(!session_chain_read(dmg_base.string(), {ls1.string()}, id, dmg_head, error, dlim) &&
+                      dmg_seen == kLayers && error.find("checksum") != std::string::npos,
+                      "stream-chain: damaged base fails payload checksum after layers handed over");
+            }
+        }
+
+        // 4. KVarN formats (kvarn5 = 4, kvarn65 = 388, kvarn56 = 6148): sealed 128-token groups, partial last group
+        //    rewritten, kvarn_part3 (grp_meta + k_stage + v_stage + kvarn_meta[4]), SavedConversation & SessionKvSource
+        {
+            auto make_kvarn = [](size_t tokens, int fmt, int64_t page_size, int64_t heads, int64_t head_dim,
+                                 uint8_t state_seed, bool include_draft) {
+                SavedConversation s;
+                for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(400 + i);
+                s.layer_lo = 0; s.layer_hi = include_draft ? 3 : 2;
+                s.cvec = false;
+                s.live = checkpoint(tokens, state_seed);
+                s.live.imgs = {{5, 0xaaaa111122223333ull}};
+                s.checkpoints.push_back(checkpoint(tokens > 128 ? tokens - 64 : tokens / 2, uint8_t(state_seed + 30)));
+                const int k_code = (fmt >> 6) & 0xf, v_code = (fmt >> 10) & 0xf;
+                const int k_bits = k_code == 0 ? 5 : k_code;
+                const int v_bits = v_code == 0 ? 5 : v_code;
+                const int64_t slices = head_dim / 128;
+                const int64_t k_row = heads * slices * ((128 * k_bits) / 8);
+                const int64_t v_row = heads * slices * ((128 * v_bits) / 8);
+                const int64_t tm_row = heads * slices * 8;
+                const int64_t cells = ((int64_t(tokens) + page_size - 1) / page_size) * page_size;
+                const int64_t whole_groups = int64_t(tokens) / 128;
+                const int64_t n_groups = (int64_t(tokens) + 127) / 128;
+                const int64_t idx_dim = 64, idx_block = 4;
+                const int64_t pooled_rows = tokens > 0 ? int64_t(tokens) / idx_block + 1 : 0;
+
+                const int n_layers = include_draft ? 3 : 2;
+                for (int L = 0; L < n_layers; ++L) {
+                    const bool is_draft = include_draft && L == n_layers - 1;
+                    ConversationKv kv;
+                    kv.format = fmt;
+                    kv.cells = cells; kv.heads = heads; kv.head_dim = head_dim;
+                    kv.page_size = page_size;
+                    kv.pooled_rows = is_draft ? 0 : pooled_rows;
+                    kv.idx_dim = idx_dim;   // real engine sets idx_dim > 0 even for KVarN draft layers
+                    const uint8_t ltag = uint8_t(L * 23 + (fmt & 0xff));
+
+                    // For groups < whole_groups (sealed): deterministic per-cell bytes (EXCEPT draft's final cell if exact-128!)
+                    // For group >= whole_groups (unsealed partial group): salt depends on `tokens` so we PROVE partial group is rewritten!
+                    auto fill_kvarn_part = [&](ConversationBuffer& buf, int64_t row_bytes, uint8_t ptag) {
+                        const size_t total = (size_t) (cells * row_bytes);
+                        buf.resize(total);
+                        buf.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                            for (size_t i = 0; i < n; ++i) {
+                                const size_t pos = at + i;
+                                const size_t cell = pos / (size_t) row_bytes;
+                                const size_t b = pos % (size_t) row_bytes;
+                                const size_t g = cell / 128;
+                                const bool sealed = (int64_t) g < whole_groups &&
+                                                    !(is_draft && cell + 1 == tokens);
+                                const size_t salt = sealed ? (cell * 31u + 7u) : (cell * 31u + tokens * 13u + 1u);
+                                p[i] = uint8_t((salt + b * 5u + ltag + ptag) & 0xffu);
+                            }
+                            return true;
+                        });
+                    };
+                    fill_kvarn_part(kv.k, k_row, 1);
+                    fill_kvarn_part(kv.v, v_row, 2);
+                    fill_kvarn_part(kv.k_scale, tm_row, 3);
+
+                    // Part 3 (v_scale = kvarn_part3): [kvarn_grp_meta (n_groups * grp_bytes), k_stage, v_stage, kvarn_meta[4]]
+                    const size_t grp_bytes = (size_t) (heads * slices * 3 * 128 * 2);
+                    const size_t stage_bytes = (size_t) (4 * 128 * heads * head_dim * 2);
+                    const size_t p3_total = (size_t) n_groups * grp_bytes + 2 * stage_bytes + 16;
+                    kv.v_scale.resize(p3_total);
+                    kv.v_scale.visit(0, p3_total, [&](uint8_t* p, size_t n, size_t at) {
+                        for (size_t i = 0; i < n; ++i) {
+                            const size_t pos = at + i;
+                            const size_t gm_end = (size_t) n_groups * grp_bytes;
+                            if (pos < gm_end) {
+                                const size_t g = pos / grp_bytes;
+                                const size_t off = pos % grp_bytes;
+                                const bool sealed_g = (int64_t) g < whole_groups &&
+                                                      !(is_draft && (int64_t) (g + 1) * 128 == (int64_t) tokens);
+                                const size_t salt = sealed_g ? (g * 71u + 3u) : (g * 71u + tokens * 19u);
+                                p[i] = uint8_t((salt + off * 3u + ltag) & 0xffu);
+                            } else {
+                                // k_stage + v_stage + kvarn_meta[4]: changes with every token count
+                                p[i] = uint8_t((tokens * 29u + (pos - gm_end) * 7u + ltag) & 0xffu);
+                            }
+                        }
+                        return true;
+                    });
+                    if (kv.pooled_rows > 0) {
+                        const size_t row_b = (size_t) idx_dim * 4;
+                        const size_t total = (size_t) kv.pooled_rows * row_b;
+                        kv.pooled.resize(total);
+                        kv.pooled.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                            for (size_t i = 0; i < n; ++i) {
+                                const size_t pos = at + i;
+                                const size_t row = pos / row_b;
+                                const size_t col = pos % row_b;
+                                const size_t salt = (row + 1 == (size_t) kv.pooled_rows) ? tokens : row * 47u;
+                                p[i] = uint8_t((salt + col * 11u + ltag) & 0xffu);
+                            }
+                            return true;
+                        });
+                    }
+                    s.kv.push_back(std::move(kv));
+                }
+                return s;
+            };
+
+            const int kvarn_fmts[3] = {4, 4 | (6 << 6), 4 | (6 << 10)};   // kvarn5, kvarn65, kvarn56
+            for (int fi = 0; fi < 3; ++fi) {
+                const int fmt = kvarn_fmts[fi];
+                // Tokens: 100 (<128, group 0 unsealed) -> 256 (exact 2 groups, draft refreshes group 1!) -> 300 (mid group 2) -> 450 (crosses group 2 seal & grows kvarn_part3)
+                const SavedConversation k0 = make_kvarn(100, fmt, 4, 2, 128, uint8_t(1 + fi * 10), true);
+                const SavedConversation k1 = make_kvarn(256, fmt, 4, 2, 128, uint8_t(2 + fi * 10), true);
+                const SavedConversation k2 = make_kvarn(300, fmt, 4, 2, 128, uint8_t(3 + fi * 10), true);
+                const SavedConversation k3 = make_kvarn(450, fmt, 4, 2, 128, uint8_t(4 + fi * 10), true);
+
+                std::vector<SessionKvPatchPlan> kp1, kp2, kp3;
+                check(session_segment_plan(k0.live.ids.size(), session_kv_meta_of(k0), k1, kp1), "kvarn: plan 100->256");
+                // At 100 tokens (< 128), whole_cells = 0 -> parts 0..3 all rewritten from offset 0
+                check(kp1[0].patch_offsets[0] == 0 && kp1[0].patch_offsets[1] == 0 &&
+                      kp1[0].patch_offsets[2] == 0 && kp1[0].patch_offsets[3] == 0,
+                      "kvarn: <128 tokens rewrites parts 0..3 from offset 0");
+
+                check(session_segment_plan(k1.live.ids.size(), session_kv_meta_of(k1), k2, kp2), "kvarn: plan 256->300");
+                const size_t grp_bytes = (size_t) (2 * 1 * 3 * 128 * 2);
+                // Main layer at 256 keeps 256 cells (2 sealed groups); draft layer at 256 keeps 128 cells (1 sealed group, refreshing cell 255!)
+                check(kp2[0].patch_offsets[3] == 2 * grp_bytes && kp2[2].patch_offsets[3] == 1 * grp_bytes,
+                      "kvarn: at exact 256 boundary main keeps 2 sealed groups and draft refreshes group 1");
+
+                check(session_segment_plan(k2.live.ids.size(), session_kv_meta_of(k2), k3, kp3), "kvarn: plan 300->450");
+                // At 300 tokens (mid group 2), BOTH main and draft keep 256 cells (2 sealed groups) and rewrite partial group 2 [256..384) + new group 3!
+                check(kp3[0].patch_offsets[3] == 2 * grp_bytes && kp3[2].patch_offsets[3] == 2 * grp_bytes &&
+                      kp3[0].patch_offsets[0] > 0 && kp3[0].patch_offsets[1] > 0 && kp3[0].patch_offsets[2] > 0,
+                      "kvarn: mid-128-group keeps sealed groups 0..1 and rewrites partial group 2 + stage tail");
+
+                const std::string pfx = "kvarn-" + std::to_string(fi);
+                const fs::path kb = dir / (pfx + ".session");
+                const fs::path ks1 = dir / (pfx + ".seg1"), ks2 = dir / (pfx + ".seg2"), ks3 = dir / (pfx + ".seg3");
+                SessionStatus kst0, kst1, kst2, kst3;
+                size_t kb0 = 0, kb1 = 0, kb2 = 0, kb3 = 0;
+                check(session_file_write(kb.string(), k0, id, kb0, error, {}, &kst0) &&
+                      session_segment_write(ks1.string(), k1, kp1, id, kst0.payload_hash, 1, k0.live.ids.size(), kb1, error, {}, &kst1) &&
+                      session_segment_write(ks2.string(), k2, kp2, id, kst1.payload_hash, 2, k1.live.ids.size(), kb2, error, {}, &kst2),
+                      "kvarn: write base + seg1 + seg2");
+                // Write seg3 through SessionKvSource and verify it never reads sealed groups 0..1 or sealed grp_meta[0..1]!
+                std::vector<ReadSpan> kreads;
+                const auto k3_srcs = make_sources_of(k3, kreads);
+                SavedConversation k3_meta = k3;
+                k3_meta.kv.clear();
+                check(session_segment_write(ks3.string(), k3_meta, k3_srcs, kp3, id, kst2.payload_hash, 3,
+                                            k2.live.ids.size(), kb3, error, {}, &kst3),
+                      "kvarn: write seg3 via SessionKvSource");
+                bool kvarn_prefix_untouched = !kreads.empty();
+                for (const auto& sp : kreads)
+                    if (sp.offset < kp3[sp.layer].patch_offsets[sp.part]) kvarn_prefix_untouched = false;
+                check(kvarn_prefix_untouched, "kvarn: SessionKvSource never reads sealed groups or sealed grp_meta");
+
+                SavedConversation kback;
+                check(session_chain_read(kb.string(), {ks1.string(), ks2.string(), ks3.string()}, id, kback, error) &&
+                      same(kback, k3), "kvarn: base+3 segments read back byte-identical to full k3");
+            }
+
+            // S3 & N2: extreme page_size / token counts do not trigger std::lcm UB or unsigned wrap,
+            // and next_tokens > b.cells is rejected cleanly
+            {
+                std::vector<SessionKvMeta> prev_m(1);
+                prev_m[0].format = 4; prev_m[0].cells = INT64_MAX; prev_m[0].page_size = INT64_MAX;
+                prev_m[0].heads = 2; prev_m[0].head_dim = 128; prev_m[0].idx_dim = 64;
+                prev_m[0].sizes = {0, 0, 0, 1024, 0};
+                std::vector<SessionKvSource> next_s(1);
+                next_s[0].format = 4; next_s[0].cells = INT64_MAX; next_s[0].page_size = INT64_MAX;
+                next_s[0].heads = 2; next_s[0].head_dim = 128; next_s[0].idx_dim = 64;
+                next_s[0].sizes = {0, 0, 0, 1024, 0};
+                std::vector<SessionKvPatchPlan> ep;
+                check(session_segment_plan(uint64_t(INT64_MAX) - 1, prev_m, uint64_t(INT64_MAX), next_s, ep) &&
+                      ep.size() == 1 && ep[0].patch_offsets[3] == 0,
+                      "kvarn: extreme INT64_MAX page_size handled without std::lcm overflow");
+                check(!session_segment_plan(uint64_t(INT64_MAX), prev_m, UINT64_MAX, next_s, ep),
+                      "kvarn: next_tokens > b.cells is rejected cleanly");
+            }
+        }
+
+        // 5. Torn/corrupt/mismatched segments, transient IO, progress, pooled edge cases, >16 MiB multi-block segment
+        {
+            const fs::path torn3 = dir / "torn.seg3";
+            const auto seg3_bytes = slurp(seg3_p);
+            spit(torn3, std::vector<char>(seg3_bytes.begin(), seg3_bytes.begin() + (std::ptrdiff_t) (seg3_bytes.size() / 2)));
+            SavedConversation keep = c0;
+            check(!session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), torn3.string()},
+                                      id, keep, error, {}, SessionChainReadOptions{false}) && same(keep, c0),
+                  "torn seg3 rejected in strict mode and leaves destination untouched");
+            SavedConversation rolled;
+            SessionChainReadResult rres;
+            check(session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), torn3.string()},
+                                     id, rolled, error, {}, SessionChainReadOptions{true}, &rres) &&
+                  rres.used_segments == 2 && rres.tail_hash == st2.payload_hash && same(rolled, c2),
+                  "torn seg3 rolls back cleanly to c2");
+
+            auto bad3 = seg3_bytes;
+            bad3[bad3.size() / 2] ^= 0x20;
+            const fs::path flip3 = dir / "flip.seg3";
+            spit(flip3, bad3);
+            check(!session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), flip3.string()},
+                                      id, keep, error, {}, SessionChainReadOptions{false}) &&
+                  error.find("checksum") != std::string::npos, "flipped byte in seg3 fails checksum");
+            check(session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), flip3.string()},
+                                     id, rolled, error, {}, SessionChainReadOptions{true}, &rres) &&
+                  rres.used_segments == 2 && same(rolled, c2), "flipped byte in seg3 rolls back to c2");
+
+            // Missing segment sets not_found and rolls back to base
+            SessionFileSummary msum;
+            SessionStatus mst;
+            const fs::path missing_seg = dir / "does-not-exist.seg1";
+            check(!session_segment_inspect(missing_seg.string(), id, st0.payload_hash, 1, msum, error, {}, &mst) &&
+                  mst.not_found, "missing segment sets SessionStatus::not_found");
+            check(session_chain_read(base_p.string(), {missing_seg.string()}, id, rolled, error, {},
+                                     SessionChainReadOptions{true}, &rres) &&
+                  rres.used_segments == 0 && same(rolled, c0), "missing seg1 rolls back to base");
+
+            // Transient IO error does NOT roll back
+            bool lock_ready = false;
+#ifdef _WIN32
+            HANDLE hlock = CreateFileW(seg1_p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            lock_ready = hlock != INVALID_HANDLE_VALUE;
+#else
+            lock_ready = ::chmod(seg1_p.c_str(), 0) == 0 && ::geteuid() != 0;
+#endif
+            if (lock_ready) {
+                SavedConversation io_out;
+                SessionStatus iost;
+                const bool iook = session_chain_read(base_p.string(), {seg1_p.string()}, id, io_out, error, {},
+                                                     SessionChainReadOptions{true}, nullptr, &iost);
+#ifdef _WIN32
+                CloseHandle(hlock);
+#else
+                (void) ::chmod(seg1_p.c_str(), 0600);
+#endif
+                check(!iook && iost.error == SessionError::io && !iost.not_found,
+                      "transient IO error on segment fails instead of rolling back");
+            }
+
+            // Aggregate progress fires monotonically across chained reads
+            SessionReadLimits plim;
+            std::vector<std::pair<uint64_t, uint64_t>> ticks;
+            plim.progress = [&](uint64_t done, uint64_t total) { ticks.push_back({done, total}); };
+            SavedConversation pback;
+            SessionChainReadResult pres;
+            check(session_chain_read(base_p.string(), {seg1_p.string(), seg2_p.string(), seg3_p.string()}, id,
+                                     pback, error, plim, {}, &pres) && same(pback, c3),
+                  "progress: chained read succeeds");
+            bool mono = !ticks.empty() && ticks.back().first == ticks.back().second && ticks.back().second == pres.bytes;
+            for (size_t i = 1; i < ticks.size(); ++i)
+                if (ticks[i].first < ticks[i - 1].first || ticks[i].second != ticks[0].second) mono = false;
+            check(mono, "progress: monotonic aggregate progress reaching exact chain byte total");
+
+            // Segment write fault injection leaves no temp file
+            SessionWriteOptions fopt;
+            fopt.fault = [](const char* step) { return std::strcmp(step, "write") == 0 ? EIO : 0; };
+            const fs::path fault_seg = dir / "fault.seg1";
+            size_t bwp = 0;
+            check(!session_segment_write(fault_seg.string(), c1, p1, id, st0.payload_hash, 1, c0.live.ids.size(), bwp, error, fopt) &&
+                  !fs::exists(fault_seg) && no_temp(dir), "failed segment write leaves no file or temp");
+
+            // Multi-block segment > 16 MiB kBlock
+            SavedConversation big_base = make_paged(64, 1, 64, 2, 256, 30);
+            SavedConversation big_ext = make_paged(64 + 17000, 1, 64, 2, 256, 31);
+            std::vector<SessionKvPatchPlan> big_plan;
+            check(session_segment_plan(big_base.live.ids.size(), session_kv_meta_of(big_base), big_ext, big_plan), "big-seg: plan");
+            const fs::path big_b = dir / "bigseg.session", big_s = dir / "bigseg.seg1";
+            SessionStatus bst0, bst1;
+            size_t bb0 = 0, bb1 = 0;
+            check(session_file_write(big_b.string(), big_base, id, bb0, error, {}, &bst0) &&
+                  session_segment_write(big_s.string(), big_ext, big_plan, id, bst0.payload_hash, 1,
+                                        big_base.live.ids.size(), bb1, error, {}, &bst1) && bb1 > (16u << 20),
+                  "big-seg: segment > 16 MiB written across multiple FileSink blocks");
+            SavedConversation big_back;
+            check(session_chain_read(big_b.string(), {big_s.string()}, id, big_back, error) && same(big_back, big_ext),
+                  "big-seg: multi-block segment reads back byte-identical");
+
+            // S1: valid segment exceeding caller SessionReadLimits sets limit_exceeded and does NOT roll back
+            {
+                SavedConversation c1_2ckpt = c1;
+                auto ck2 = c1_2ckpt.live;
+                ck2.ids.pop_back();
+                ck2.imgs.clear();
+                c1_2ckpt.checkpoints.push_back(std::move(ck2));
+                const fs::path ck_seg = dir / "two-ckpt.seg1";
+                size_t ck_bw = 0;
+                SessionStatus ck_wst;
+                check(session_segment_write(ck_seg.string(), c1_2ckpt, p1, id, st0.payload_hash, 1,
+                                            c0.live.ids.size(), ck_bw, error, {}, &ck_wst),
+                      "limit-exceeded: write valid seg1 with 2 checkpoints");
+                SessionReadLimits tight;
+                tight.max_checkpoints = 1;
+                SessionFileSummary lsum;
+                SessionStatus list_st;
+                check(!session_segment_inspect(ck_seg.string(), id, st0.payload_hash, 1, lsum, error, tight, &list_st) &&
+                      list_st.error == SessionError::invalid && list_st.limit_exceeded,
+                      "limit-exceeded: segment_inspect flags limit_exceeded");
+                SavedConversation lout;
+                SessionStatus lread_st;
+                check(!session_chain_read(base_p.string(), {ck_seg.string()}, id, lout, error, tight,
+                                          SessionChainReadOptions{true}, nullptr, &lread_st) &&
+                      lread_st.error == SessionError::invalid && lread_st.limit_exceeded,
+                      "limit-exceeded: allow_tail_rollback does NOT roll back valid segment exceeding max_checkpoints");
+                tight.max_checkpoints = 4;
+                check(session_chain_read(base_p.string(), {ck_seg.string()}, id, lout, error, tight) &&
+                      same(lout, c1_2ckpt),
+                      "limit-exceeded: chain still reads cleanly under higher max_checkpoints");
+            }
+
+            // S2 / N5: real Step 3 rollback_to_base() does NOT invoke limits.admit a second time when base need <= chain need
+            {
+                // Valid checksum, parent_hash == base.payload_hash, seq == 1, so Step 2 (segment_inspect_impl) and
+                // Step 2b (limits.admit) succeed; Step 3 rejects base_tokens mismatch and calls rollback_to_base().
+                const fs::path bad_bt_seg = dir / "bad-basetok.seg1";
+                size_t bbw = 0;
+                SessionStatus bbst;
+                check(session_segment_write(bad_bt_seg.string(), c1, p1, id, st0.payload_hash, 1,
+                                            c0.live.ids.size() + 1, bbw, error, {}, &bbst),
+                      "rollback-to-base: write valid-checksum seg1 with mismatched base_tokens");
+                SavedConversation strict_out;
+                check(!session_chain_read(base_p.string(), {bad_bt_seg.string()}, id, strict_out, error, {},
+                                          SessionChainReadOptions{false}) &&
+                      error.find("does not extend base") != std::string::npos,
+                      "rollback-to-base: strict mode fails in Step 3 (proving Step 2 inspect passed)");
+                int admit_calls = 0;
+                SessionReadLimits alim;
+                alim.admit = [&](uint64_t, std::string&) { ++admit_calls; return true; };
+                SavedConversation aout;
+                SessionChainReadResult ares;
+                check(session_chain_read(base_p.string(), {bad_bt_seg.string()}, id, aout, error, alim,
+                                         SessionChainReadOptions{true}, &ares) &&
+                      ares.used_segments == 0 && same(aout, c0) && admit_calls == 1,
+                      "rollback-to-base: session_chain_read invokes limits.admit once across Step 3 rollback");
+                int admit_calls_layers = 0;
+                SessionReadLimits alim2;
+                alim2.max_tokens = c1.live.ids.size();
+                alim2.max_checkpoints = c1.checkpoints.size();
+                alim2.max_state_bytes = {c1.live.gdn.size(), c1.live.ple.size(), c1.live.tails.size(),
+                                         c1.live.dead.size(), c1.live.block_pos.size()};
+                for (const auto& ck : c1.checkpoints) {
+                    alim2.max_state_bytes[0] = std::max<uint64_t>(alim2.max_state_bytes[0], ck.gdn.size());
+                    alim2.max_state_bytes[1] = std::max<uint64_t>(alim2.max_state_bytes[1], ck.ple.size());
+                    alim2.max_state_bytes[2] = std::max<uint64_t>(alim2.max_state_bytes[2], ck.tails.size());
+                    alim2.max_state_bytes[3] = std::max<uint64_t>(alim2.max_state_bytes[3], ck.dead.size());
+                    alim2.max_state_bytes[4] = std::max<uint64_t>(alim2.max_state_bytes[4], ck.block_pos.size());
+                }
+                alim2.max_kv_layers = c1.kv.size();
+                alim2.max_kv_bytes.resize(c1.kv.size());
+                for (size_t L = 0; L < c1.kv.size(); ++L)
+                    alim2.max_kv_bytes[L] = {c1.kv[L].k.size(), c1.kv[L].v.size(), c1.kv[L].k_scale.size(),
+                                             c1.kv[L].v_scale.size(), c1.kv[L].pooled.size()};
+                alim2.admit = [&](uint64_t, std::string&) { ++admit_calls_layers; return true; };
+                SavedConversation lout;
+                SessionChainReadResult lres;
+                check(session_chain_read_layers(
+                          base_p.string(), {bad_bt_seg.string()}, id,
+                          [&](SavedConversation&& m, size_t n) { lout = std::move(m); lout.kv.resize(n); return true; },
+                          [&](size_t L, ConversationKv&& kv) { lout.kv[L] = std::move(kv); return true; },
+                          error, alim2, SessionChainReadOptions{true}, &lres) &&
+                      lres.used_segments == 0 && same(lout, c0) && admit_calls_layers == 1,
+                      "rollback-to-base: session_chain_read_layers invokes limits.admit once across Step 3 rollback");
+            }
+
+#ifdef STRATA_WITH_LOOP
+            // B1 / N4: loop_key chain continuity, mismatch rejection/rollback, and used_segments == 0 propagation
+            {
+                const fs::path lb = dir / "loop.session";
+                const fs::path ls1 = dir / "loop.seg1";
+                const fs::path ls1_bad = dir / "loop-badkey.seg1";
+                SavedConversation lc0 = c0;
+                SavedConversation lc1 = c1;
+                SavedConversation lc1_bad = c1;
+                lc0.loop_key = 0x1111222233334444ull;
+                lc1.loop_key = 0x1111222233334444ull;
+                lc1_bad.loop_key = 0x5555666677778888ull;
+                SessionStatus lst0, lst1, lst1b;
+                size_t lbw0 = 0, lbw1 = 0, lbw1b = 0;
+                check(session_file_write(lb.string(), lc0, id, lbw0, error, {}, &lst0) &&
+                      session_segment_write(ls1.string(), lc1, p1, id, lst0.payload_hash, 1,
+                                            lc0.live.ids.size(), lbw1, error, {}, &lst1) &&
+                      session_segment_write(ls1_bad.string(), lc1_bad, p1, id, lst0.payload_hash, 1,
+                                            lc0.live.ids.size(), lbw1b, error, {}, &lst1b),
+                      "loop-key: write base + matching seg1 + mismatched seg1");
+                SavedConversation lback;
+                SessionChainReadResult lres;
+                check(session_chain_read(lb.string(), {ls1.string()}, id, lback, error, {}, {}, &lres) &&
+                      same(lback, lc1) && lres.used_segments == 1 && lres.loop_key == lc0.loop_key &&
+                      lback.loop_key == lc0.loop_key,
+                      "loop-key: matching base+seg1 round-trips and returns loop_key");
+                SavedConversation l0_out;
+                SessionChainReadResult lres0;
+                check(session_chain_read_layers(
+                          lb.string(), {}, id,
+                          [&](SavedConversation&& m, size_t n) { l0_out = std::move(m); l0_out.kv.resize(n); return true; },
+                          [&](size_t L, ConversationKv&& kv) { l0_out.kv[L] = std::move(kv); return true; },
+                          error, {}, {}, &lres0) &&
+                      lres0.used_segments == 0 && lres0.loop_key == lc0.loop_key && same(l0_out, lc0),
+                      "loop-key: session_chain_read_layers with used_segments==0 returns base loop_key");
+                SavedConversation lstrict;
+                check(!session_chain_read(lb.string(), {ls1_bad.string()}, id, lstrict, error, {},
+                                          SessionChainReadOptions{false}),
+                      "loop-key: mismatched segment loop_key rejected in strict mode");
+                SavedConversation lrb;
+                SessionChainReadResult lrb_res;
+                check(session_chain_read(lb.string(), {ls1_bad.string()}, id, lrb, error, {},
+                                         SessionChainReadOptions{true}, &lrb_res) &&
+                      lrb_res.used_segments == 0 && lrb_res.loop_key == lc0.loop_key && same(lrb, lc0),
+                      "loop-key: mismatched segment loop_key rolls back cleanly to base");
+            }
+#endif
+
+            // 6. Part 3: Checkpoint deduplication by reference across 6 appends, drops, mutated bytes,
+            //    used-stamp updates, torn-tail rollback resolution, tampered refs, and v1 backwards compatibility.
+            {
+                // Realistic scaled shape: 2 MiB live state, 2 MiB per checkpoint, ~4 KiB/token K/V across 2 layers.
+                constexpr size_t kCkptBytes = 2u << 20;
+                auto make_ckpt = [&](size_t toks, uint8_t tag, uint64_t used_stamp, bool mutate_one = false) {
+                    ConversationCheckpoint ck;
+                    ck.ids.resize(toks);
+                    for (size_t i = 0; i < toks; ++i) ck.ids[i] = int32_t(10000 + i);
+                    ck.imgs = {{16, 0xABCD0000ull + tag}};
+                    ck.gdn.resize(kCkptBytes);
+                    for (size_t i = 0; i < ck.gdn.size(); ++i)
+                        ck.gdn[i] = uint8_t((i * 131u + tag * 37u + toks) & 0xffu);
+                    if (mutate_one) ck.gdn[ck.gdn.size() / 2] ^= 0x7Fu;
+                    ck.ple.assign(4096, uint8_t(tag ^ 0x11u));
+                    ck.tails.assign(1024, uint8_t(tag ^ 0x22u));
+                    ck.dead.assign(256, uint8_t(tag ^ 0x33u));
+                    ck.block_pos.assign(256, uint8_t(tag ^ 0x44u));
+                    ck.used = used_stamp;
+                    return ck;
+                };
+                auto make_state = [&](size_t toks, const std::vector<ConversationCheckpoint>& ckpts, uint8_t live_tag) {
+                    SavedConversation s = make_paged(toks, 2, 64, 2, 128, live_tag);
+                    s.live.ids.resize(toks);
+                    for (size_t i = 0; i < toks; ++i) s.live.ids[i] = int32_t(10000 + i);
+                    s.live.imgs = {{16, 0xABCD0000ull + 1}};
+                    s.live.gdn.resize(kCkptBytes);
+                    for (size_t i = 0; i < s.live.gdn.size(); ++i)
+                        s.live.gdn[i] = uint8_t((i * 97u + live_tag * 53u) & 0xffu);
+                    s.live.ple.assign(4096, uint8_t(live_tag));
+                    s.checkpoints = ckpts;
+                    return s;
+                };
+
+                // Build base (1 ckpt) + 6 appends, each adding 1 new checkpoint and keeping all previous ones
+                // (also bumping an old checkpoint's `used` stamp on turn 3 to verify dedup still triggers).
+                std::vector<SavedConversation> turns;
+                std::vector<ConversationCheckpoint> chain_ckpts;
+                chain_ckpts.push_back(make_ckpt(3840, 1, 10));
+                turns.push_back(make_state(4096, chain_ckpts, 1));
+                for (int t = 1; t <= 6; ++t) {
+                    if (t == 3) chain_ckpts[0].used = 999;   // LRU stamp changed, payload identical -> still a 33-byte ref!
+                    chain_ckpts.push_back(make_ckpt(4096 + size_t(t - 1) * 64, uint8_t(t + 1), uint64_t(10 + t)));
+                    turns.push_back(make_state(4096 + size_t(t) * 64, chain_ckpts, uint8_t(t + 1)));
+                }
+
+                const fs::path p3_base = dir / "p3-dedup.session";
+                SessionStatus p3_st0;
+                size_t p3_base_b = 0;
+                check(session_file_write(p3_base.string(), turns[0], id, p3_base_b, error, {}, &p3_st0),
+                      "p3-file: write base with 1 checkpoint");
+                SessionFileSummary base_sum;
+                check(session_file_inspect(p3_base.string(), id, base_sum, error, true) &&
+                      base_sum.checkpoint_meta.size() == 1 && base_sum.checkpoint_meta[0].source_seq == 0 &&
+                      base_sum.checkpoint_meta[0].content_hash == session_checkpoint_hash(turns[0].checkpoints[0]),
+                      "p3-file: base inspect computes exact checkpoint content_hash in O(1) RAM");
+
+                std::vector<std::string> seg_paths;
+                std::vector<size_t> seg_sizes;
+                std::vector<uint64_t> seg_hashes;
+                std::vector<ConversationCheckpoint> prev_stubs = turns[0].checkpoints;
+                std::vector<SessionCheckpointMeta> prev_cmeta = base_sum.checkpoint_meta;
+                std::vector<SessionKvMeta> prev_kv = base_sum.kv;
+                uint64_t prev_h = p3_st0.payload_hash;
+                uint64_t prev_tok = turns[0].live.ids.size();
+
+                std::printf("ssdappend-part3 file_test (2 MiB live + 2 MiB/ckpt, 6 appends): base=%zu bytes\n", p3_base_b);
+                for (int t = 1; t <= 6; ++t) {
+                    std::vector<SessionKvPatchPlan> kp;
+                    check(session_segment_plan(prev_tok, prev_kv, turns[t], kp), "p3-file: plan kv");
+                    std::vector<SessionCheckpointMeta> cp;
+                    session_checkpoint_plan(prev_stubs, prev_cmeta, (uint32_t) t, turns[t].checkpoints, cp);
+                    size_t ref_count = 0, inline_count = 0;
+                    for (const auto& m : cp) { if (m.is_ref) ++ref_count; else ++inline_count; }
+                    check(ref_count == (size_t) t && inline_count == 1,
+                          "p3-file: exactly previous checkpoints referenced and 1 new checkpoint inline");
+                    const uint64_t pred_sz = session_segment_size(turns[t], kp, &cp);
+                    const fs::path sp = dir / ("p3-dedup.seg" + std::to_string(t));
+                    size_t sw = 0;
+                    SessionStatus sst;
+                    check(session_segment_write(sp.string(), turns[t], kp, id, prev_h, (uint32_t) t, prev_tok,
+                                                sw, error, {}, &sst, &cp) && sw == pred_sz,
+                          "p3-file: write deduplicated seg and match predicted size");
+                    // Segment size must be ~ live (2 MiB) + 1 new checkpoint (2 MiB) + K/V delta (< 1 MiB) = < 5.5 MiB
+                    // (without dedup, turn 6 with 7 checkpoints would be > 16 MiB!).
+                    const uint64_t full_est = turns[t].bytes();
+                    std::printf("  seg%d (%zu ckpts: %zu ref, %zu inline): %zu bytes (%.1f%% of full %llu bytes)\n",
+                                t, turns[t].checkpoints.size(), ref_count, inline_count, sw,
+                                100.0 * double(sw) / double(full_est), (unsigned long long) full_est);
+                    check(sw > 2 * kCkptBytes && sw < 2 * kCkptBytes + (2u << 20),
+                          "p3-file: segment size is live + 1 new checkpoint + K/V delta");
+                    seg_paths.push_back(sp.string());
+                    seg_sizes.push_back(sw);
+                    seg_hashes.push_back(sst.payload_hash);
+                    prev_stubs.clear();
+                    for (const auto& c : turns[t].checkpoints) {
+                        ConversationCheckpoint st; st.ids = c.ids; st.imgs = c.imgs; prev_stubs.push_back(std::move(st));
+                    }
+                    prev_cmeta = cp;
+                    for (auto& m : prev_cmeta) m.is_ref = false;
+                    prev_kv = session_kv_meta_of(turns[t]);
+                    prev_h = sst.payload_hash;
+                    prev_tok = turns[t].live.ids.size();
+                }
+
+                // Whole chain read + streamed on_kv_layer read + exact limits.admit preflight for base-ref checkpoints
+                SavedConversation whole_back;
+                SessionChainReadResult wres;
+                uint64_t admitted_seen = 0;
+                SessionReadLimits alim;
+                alim.admit = [&](uint64_t need, std::string&) { admitted_seen = need; return true; };
+                check(session_chain_read(p3_base.string(), seg_paths, id, whole_back, error, alim, {}, &wres) &&
+                      wres.used_segments == 6 && wres.checkpoint_meta.size() == 7 && same(whole_back, turns[6]),
+                      "p3-file: whole read of 6-append dedup chain is byte-identical (including updated used stamp)");
+                // admit must include live (2 MiB) + all 7 resolved checkpoints (14 MiB) > 16 MiB!
+                check(admitted_seen > 8 * kCkptBytes,
+                      "p3-file: limits.admit counts resolved base + earlier-segment checkpoint bytes");
+
+                SavedConversation stream_back;
+                std::vector<ConversationKv> streamed_kv(turns[6].kv.size());
+                size_t sl_count = 0;
+                SessionReadLimits slim;
+                slim.on_kv_layer = [&](const SavedConversation& h, size_t L, ConversationKv& kv, std::string&) {
+                    if (L == 0) check(h.checkpoints.size() == 7 && h.checkpoints[0].used == 999,
+                                      "p3-file: on_kv_layer sees all 7 resolved checkpoints on layer 0");
+                    streamed_kv[L] = std::move(kv);
+                    ++sl_count;
+                    return true;
+                };
+                check(session_chain_read(p3_base.string(), seg_paths, id, stream_back, error, slim) &&
+                      sl_count == turns[6].kv.size() && stream_back.kv.size() == turns[6].kv.size(),
+                      "p3-file: streamed on_kv_layer read succeeds on 6-append dedup chain");
+                stream_back.kv = std::move(streamed_kv);
+                check(same(stream_back, turns[6]), "p3-file: streamed read is byte-identical to turns[6]");
+
+                // Turn 7: DROP checkpoints 0 (from base) and 2 (from seg2), MUTATE bytes of checkpoint 1 under SAME token count!
+                std::vector<ConversationCheckpoint> t7_ckpts;
+                t7_ckpts.push_back(make_ckpt(4096, 2, 77, /*mutate_one=*/true));   // same token count & ids as seg1 ckpt, 1 byte flipped!
+                t7_ckpts.push_back(chain_ckpts[4]);   // kept from seg4 -> ref
+                t7_ckpts.push_back(chain_ckpts[6]);   // kept from seg6 -> ref
+                SavedConversation turn7 = make_state(4096 + 7 * 64, t7_ckpts, 77);
+                std::vector<SessionKvPatchPlan> kp7;
+                check(session_segment_plan(prev_tok, prev_kv, turn7, kp7), "p3-file: plan turn7");
+                std::vector<SessionCheckpointMeta> cp7;
+                session_checkpoint_plan(prev_stubs, prev_cmeta, 7, turn7.checkpoints, cp7);
+                check(!cp7[0].is_ref && cp7[1].is_ref && cp7[2].is_ref &&
+                      cp7[1].source_seq == 4 && cp7[2].source_seq == 6,
+                      "p3-file: mutated checkpoint under same token count written inline; dropped checkpoints omitted; others referenced");
+                const fs::path sp7 = dir / "p3-dedup.seg7";
+                size_t sw7 = 0;
+                SessionStatus sst7;
+                check(session_segment_write(sp7.string(), turn7, kp7, id, prev_h, 7, prev_tok, sw7, error, {}, &sst7, &cp7),
+                      "p3-file: write seg7 (drop + mutate)");
+                auto segs7 = seg_paths;
+                segs7.push_back(sp7.string());
+                SavedConversation back7;
+                check(session_chain_read(p3_base.string(), segs7, id, back7, error) && same(back7, turn7),
+                      "p3-file: drop + mutated-checkpoint chain reads back byte-identical");
+
+                // Torn-tail rollback across references: truncate seg7 -> rolls back to turns[6] with all 7 refs intact!
+                const fs::path torn7 = dir / "p3-dedup-torn.seg7";
+                const auto s7_raw = slurp(sp7);
+                spit(torn7, std::vector<char>(s7_raw.begin(), s7_raw.begin() + (std::ptrdiff_t) (s7_raw.size() / 2)));
+                auto segs_torn = seg_paths;
+                segs_torn.push_back(torn7.string());
+                SavedConversation rb6;
+                SessionChainReadResult rbres6;
+                check(session_chain_read(p3_base.string(), segs_torn, id, rb6, error, {},
+                                         SessionChainReadOptions{true}, &rbres6) &&
+                      rbres6.used_segments == 6 && same(rb6, turns[6]),
+                      "p3-file: torn seg7 rolls back to turns[6] resolving all base + seg1..seg5 refs");
+
+                // Tampered base-checkpoint reference hash in seg7 -> rejected in strict mode, rolls back to turns[6]!
+                std::vector<SessionCheckpointMeta> bad_cp = cp7;
+                bad_cp[1].source_seq = 0;
+                bad_cp[1].source_index = 0;
+                bad_cp[1].token_count = turns[0].checkpoints[0].ids.size();
+                bad_cp[1].content_hash ^= 0x12345678ull;   // bogus hash against base[0]!
+                SavedConversation turn7_bad = turn7;
+                turn7_bad.checkpoints[1] = turns[0].checkpoints[0];
+                const fs::path sp7_badref = dir / "p3-dedup-badref.seg7";
+                size_t sw7b = 0;
+                check(session_segment_write(sp7_badref.string(), turn7_bad, kp7, id, prev_h, 7, prev_tok,
+                                            sw7b, error, {}, nullptr, &bad_cp),
+                      "p3-file: write seg7 with bogus base-ref content_hash");
+                auto segs_badref = seg_paths;
+                segs_badref.push_back(sp7_badref.string());
+                SavedConversation bad_strict, bad_rb;
+                SessionChainReadResult bad_rb_res;
+                check(!session_chain_read(p3_base.string(), segs_badref, id, bad_strict, error, {},
+                                          SessionChainReadOptions{false}),
+                      "p3-file: tampered base-ref hash rejected in strict mode");
+                check(session_chain_read(p3_base.string(), segs_badref, id, bad_rb, error, {},
+                                         SessionChainReadOptions{true}, &bad_rb_res) &&
+                      bad_rb_res.used_segments == 6 && same(bad_rb, turns[6]),
+                      "p3-file: tampered base-ref hash rolls back cleanly to turns[6]");
+
+                // ---- REVIEW EXTRA: tampered reference to a SEGMENT origin (not base), and a self reference ----
+                for (int variant = 0; variant < 1; ++variant) {
+                    std::vector<SessionCheckpointMeta> bad2 = cp7;
+                    if (variant == 0) bad2[2].content_hash ^= 0x9abcdefull;   // ref into seg6, bogus hash
+                    else bad2[2].source_seq = 7;                              // reference to itself
+                    const fs::path sp7_b2 = dir / (variant == 0 ? "rx-badseghash.seg7" : "rx-selfref.seg7");
+                    size_t sw7c = 0;
+                    check(session_segment_write(sp7_b2.string(), turn7, kp7, id, prev_h, 7, prev_tok,
+                                                sw7c, error, {}, nullptr, &bad2), (std::string("rx5: write bad-ref seg7 variant ") + std::to_string(variant) + ": " + error).c_str());
+                    auto segs_b2 = seg_paths;
+                    segs_b2.push_back(sp7_b2.string());
+                    SavedConversation b2s, b2r;
+                    SessionChainReadResult b2res;
+                    check(!session_chain_read(p3_base.string(), segs_b2, id, b2s, error, {}, SessionChainReadOptions{false}),
+                          "rx5: strict read rejects tampered segment ref");
+                    check(session_chain_read(p3_base.string(), segs_b2, id, b2r, error, {},
+                                             SessionChainReadOptions{true}, &b2res) &&
+                          b2res.used_segments == 6 && same(b2r, turns[6]),
+                          "rx5: rollback read drops the tampered segment and returns turns[6]");
+                }
+
+                // Backwards compatibility: write a genuine Part-2 v1 segment (version=1, no kind byte) and verify
+                // it inspects, reads byte-identical, AND supports chaining a Part-3 v2 dedup segment on top of it!
+                {
+                    auto write_v1_seg = [&](const fs::path& outp, const SavedConversation& s,
+                                            const std::vector<SessionKvPatchPlan>& pl, uint64_t phash,
+                                            uint32_t seq, uint64_t btok, uint64_t& out_hash) {
+                        std::vector<uint8_t> pay;
+                        auto app = [&](const void* p, size_t n) {
+                            const auto* b = static_cast<const uint8_t*>(p);
+                            pay.insert(pay.end(), b, b + n);
+                        };
+                        auto u64 = [&](uint64_t v) { app(&v, 8); };
+                        auto i64 = [&](int64_t v) { app(&v, 8); };
+                        auto put_cp_v1 = [&](const ConversationCheckpoint& c) {
+                            u64(c.ids.size());
+                            if (!c.ids.empty()) app(c.ids.data(), c.ids.size() * 4);
+                            u64(c.imgs.size());
+                            for (const auto& k : c.imgs) { i64(k.start); u64(k.hash); }
+                            auto vec8 = [&](const std::vector<uint8_t>& v) { u64(v.size()); if (!v.empty()) app(v.data(), v.size()); };
+                            vec8(c.gdn); vec8(c.ple); vec8(c.tails); vec8(c.dead); vec8(c.block_pos);
+                            u64(c.used);
+                        };
+                        for (int64_t gv : s.geometry) i64(gv);
+                        i64(s.layer_lo); i64(s.layer_hi); u64(s.cvec ? 1 : 0); u64(btok);
+                        put_cp_v1(s.live);
+                        u64(s.checkpoints.size());
+                        for (const auto& c : s.checkpoints) put_cp_v1(c);
+                        u64(s.kv.size());
+                        for (size_t L = 0; L < s.kv.size(); ++L) {
+                            const auto& k = s.kv[L];
+                            i64(k.format); i64(k.cells); i64(k.heads); i64(k.head_dim);
+                            i64(k.page_size); i64(k.pooled_rows); i64(k.idx_dim);
+                            const std::array<const ConversationBuffer*, 5> pts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                            for (size_t p = 0; p < 5; ++p) {
+                                const size_t sz = pts[p]->size(), off = pl[L].patch_offsets[p];
+                                u64(sz); u64(off);
+                                pts[p]->visit(off, sz - off, [&](const uint8_t* ptr, size_t len, size_t) {
+                                    app(ptr, len);
+                                    return true;
+                                });
+                            }
+                        }
+                        uint8_t hdr[64] = {};
+                        std::memcpy(hdr, "STRSEGM\x01", 8);
+                        const uint32_t ver = 1, hsz = 64, flg = 0;
+                        const uint64_t plen = pay.size();
+                        std::memcpy(hdr + 8, &ver, 4); std::memcpy(hdr + 12, &hsz, 4);
+                        std::memcpy(hdr + 16, &id.model, 8); std::memcpy(hdr + 24, &id.config, 8);
+                        std::memcpy(hdr + 32, &plen, 8); std::memcpy(hdr + 40, &phash, 8);
+                        std::memcpy(hdr + 48, &seq, 4); std::memcpy(hdr + 52, &flg, 4);
+                        const uint64_t hh = session_hash64(hdr, 56, 0);
+                        std::memcpy(hdr + 56, &hh, 8);
+                        out_hash = session_hash64(pay.data(), pay.size(), 0);
+                        uint8_t tr[16] = {};
+                        std::memcpy(tr, &out_hash, 8);
+                        std::memcpy(tr + 8, "STRSEGE\x01", 8);
+                        std::vector<char> full;
+                        full.reserve(64 + pay.size() + 16);
+                        full.insert(full.end(), (const char*) hdr, (const char*) hdr + 64);
+                        full.insert(full.end(), (const char*) pay.data(), (const char*) pay.data() + pay.size());
+                        full.insert(full.end(), (const char*) tr, (const char*) tr + 16);
+                        spit(outp, full);
+                    };
+
+                    const fs::path v1_s1 = dir / "legacy-v1.seg1";
+                    std::vector<SessionKvPatchPlan> v1p;
+                    check(session_segment_plan(turns[0].live.ids.size(), base_sum.kv, turns[1], v1p), "v1-compat: plan seg1");
+                    uint64_t v1_h = 0;
+                    write_v1_seg(v1_s1, turns[1], v1p, p3_st0.payload_hash, 1, turns[0].live.ids.size(), v1_h);
+                    SessionFileSummary v1_sum;
+                    check(session_segment_inspect(v1_s1.string(), id, p3_st0.payload_hash, 1, v1_sum, error) &&
+                          v1_sum.seg_version == 1 && v1_sum.checkpoint_meta.size() == 2 &&
+                          !v1_sum.checkpoint_meta[0].is_ref && v1_sum.checkpoint_meta[0].source_seq == 1,
+                          "v1-compat: Part-2 v1 segment inspects cleanly and computes checkpoint hashes");
+                    SavedConversation v1_back;
+                    check(session_chain_read(p3_base.string(), {v1_s1.string()}, id, v1_back, error) && same(v1_back, turns[1]),
+                          "v1-compat: Part-2 v1 segment reads back byte-identical");
+
+                    // Chain a Part-3 v2 dedup segment on top of the Part-2 v1 segment!
+                    std::vector<SessionKvPatchPlan> v2p;
+                    check(session_segment_plan(turns[1].live.ids.size(), v1_sum.kv, turns[2], v2p), "v1-compat: plan v2 seg2");
+                    std::vector<SessionCheckpointMeta> v2cp;
+                    session_checkpoint_plan(v1_sum.checkpoints, v1_sum.checkpoint_meta, 2, turns[2].checkpoints, v2cp);
+                    check(v2cp[0].is_ref && v2cp[0].source_seq == 1 && v2cp[1].is_ref && v2cp[1].source_seq == 1 && !v2cp[2].is_ref,
+                          "v1-compat: v2 seg2 references inline checkpoints from v1 seg1");
+                    const fs::path v2_s2 = dir / "legacy-v1.seg2";
+                    size_t v2_w = 0;
+                    check(session_segment_write(v2_s2.string(), turns[2], v2p, id, v1_h, 2, turns[1].live.ids.size(),
+                                                v2_w, error, {}, nullptr, &v2cp),
+                          "v1-compat: write v2 seg2 on top of v1 seg1");
+                    SavedConversation v12_back;
+                    check(session_chain_read(p3_base.string(), {v1_s1.string(), v2_s2.string()}, id, v12_back, error) &&
+                          same(v12_back, turns[2]),
+                          "v1-compat: base + v1 seg1 + v2 seg2 reads back byte-identical");
+                }
+            }
+        }
+    }
 
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);

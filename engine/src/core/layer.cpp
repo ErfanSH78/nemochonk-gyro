@@ -14,6 +14,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/fuse_decode.hpp"
@@ -208,7 +209,8 @@ if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset,
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false, g_kv_kvarn = false;
+            int g_kv_kvarn_k_bits = 5, g_kv_kvarn_v_bits = 5; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
@@ -216,6 +218,14 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
+void qsa_set_kv_kvarn(bool enabled, int k_bits, int v_bits) {
+    g_kv_kvarn = enabled;
+    if (k_bits >= 4 && k_bits <= 6) g_kv_kvarn_k_bits = k_bits;
+    if (v_bits >= 4 && v_bits <= 6) g_kv_kvarn_v_bits = v_bits;
+}
+bool qsa_kv_kvarn() { return g_kv_kvarn; }
+int qsa_kv_kvarn_k_bits() { return g_kv_kvarn_k_bits; }
+int qsa_kv_kvarn_v_bits() { return g_kv_kvarn_v_bits; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k
 (uint64_t) (g.n_embd / 32) * 34,
@@ -992,7 +1002,10 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
-uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
+uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, int64_t max_cells, bool hybrid, bool int8, bool kvarn) {
+    if (kvarn) {
+        return strata::kernels::kv_kvarn_pool_bytes(s, pages, max_cells, g_kv_kvarn_k_bits, g_kv_kvarn_v_bits) + 64;
+    }
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2 +
@@ -1150,32 +1163,35 @@ static bool qsa_rope_table_needed() {
 
 
 int qsa_kv_format_configured() {
+    if (g_kv_kvarn) return strata::kernels::kKvKvarn;
     if (g_kv_hybrid) return strata::kernels::kKvHybrid;
     if (g_kv_q4) return strata::kernels::kKvQ4;
     return g_kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 bool qsa_kv_rot_configured() {
-    return g_kv_q4 || (g_kv_int8 && !g_kv_q4 && g_kv_int8_rot);
+    return g_kv_q4 || g_kv_kvarn || (g_kv_int8 && !g_kv_q4 && g_kv_int8_rot);
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool external_kv_pool, bool with_page_table) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
-    const bool slot_vmm = !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 && ring_cells <= 0;
+    const bool slot_vmm = !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && !(g_kv_kvarn && ring_cells <= 0) && p.mode == 0 && ring_cells <= 0;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
     uint64_t n = 0;
-    if (slot_vmm) {
+    const bool use_kvarn = g_kv_kvarn && ring_cells <= 0;
+    if (slot_vmm && !use_kvarn) {
         // STRATA_SLOT_KV_ELASTIC: keep tiny INT8/K8V4 scale arrays in the arena (avoids 2 MiB per-array VMM rounding waste)
         const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;
         const uint64_t scale_bytes = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         if (g_kv_hybrid && ring_cells <= 0) n += scale_bytes + 32;
         else if (!g_kv_q4 && g_kv_int8) n += 2 * scale_bytes + 64;
-    } else if (!external_kv_pool && !(g_kv_elastic && p.mode == 0)) {   // the elastic/shared K/V's pools live externally
-        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    } else if ((!external_kv_pool || use_kvarn) && !(g_kv_elastic && p.mode == 0 && !use_kvarn)) {   // the elastic/shared K/V's pools live externally
+        n += kv_pool_bytes(s, p.slots, max_cells, g_kv_hybrid && ring_cells <= 0,
+                           g_kv_int8 || g_kv_hybrid,
+                           use_kvarn) + 4 * 16;   // K/V pools (the VRAM slots)
     }
-    if (with_page_table) n += (uint64_t) p.pages * 4;                          // page_table
+    if (with_page_table || use_kvarn) n += (uint64_t) p.pages * 4;             // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
@@ -1205,7 +1221,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+    if (g_kv_kvarn && ring_cells <= 0) {
+        st.kv_kvarn = true;
+        st.kv_kvarn_k_bits = g_kv_kvarn_k_bits;
+        st.kv_kvarn_v_bits = g_kv_kvarn_v_bits;
+        st.kv_int8 = false;
+        st.kv_q4 = false;
+        st.kv_hybrid = false;
+    }
+    st.kv_rot = st.kv_q4 || st.kv_kvarn || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     st.shared_kv.reset();
@@ -1213,9 +1237,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
-    const bool use_shared = (shared_arena != nullptr && p.mode == 0 && shared_layer_idx >= 0 &&
+    const bool use_shared = (shared_arena != nullptr && p.mode == 0 && !st.kv_kvarn && shared_layer_idx >= 0 &&
                              shared_layer_idx < shared_arena->n_qsa_layers);
-    const bool slot_vmm = !use_shared && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 && ring_cells <= 0;
+    const bool slot_vmm = !use_shared && g_slot_kv_elastic && !g_kv_elastic && !st.kv_kvarn && p.mode == 0 && ring_cells <= 0;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
     float* idx_vmm_ptr = nullptr;
     if (use_shared) {
@@ -1284,7 +1308,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (idx_vmm) idx_vmm_ptr = (float*) (b + o[pool->idx_array]);
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
-    } else if (g_kv_elastic && p.mode == 0) {
+    } else if (g_kv_elastic && p.mode == 0 && !st.kv_kvarn) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
@@ -1319,6 +1343,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else { st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]); }
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
+    } else if (st.kv_kvarn) {
+        st.k_kvarn = c.take_bytes((uint64_t) p.slots * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_k_bits));
+        st.v_kvarn = c.take_bytes((uint64_t) p.slots * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_v_bits));
+        st.kvarn_tok_meta = c.take<uint16_t>((uint64_t) p.slots * (strata::kernels::kv_kvarn_block_tok_meta_bytes(s) / sizeof(uint16_t)));
+        st.kvarn_grp_meta = c.take<uint16_t>(strata::kernels::kv_kvarn_grp_meta_bytes(s, max_cells) / sizeof(uint16_t));
+        st.k_kvarn_stage = c.take<uint16_t>(strata::kernels::kv_kvarn_stage_elems(s));
+        st.v_kvarn_stage = c.take<uint16_t>(strata::kernels::kv_kvarn_stage_elems(s));
+        st.kvarn_meta = c.take<int32_t>(strata::kernels::KVARN_META_INTS);
+        st.kvarn_desc = c.take<strata::kernels::KvarnAttnPool>(1);
+        strata::kernels::KvarnAttnPool hdesc{};
+        hdesc.k_kvarn = st.k_kvarn;
+        hdesc.v_kvarn = st.v_kvarn;
+        hdesc.kvarn_tok_meta = st.kvarn_tok_meta;
+        hdesc.kvarn_grp_meta = st.kvarn_grp_meta;
+        hdesc.k_kvarn_stage = st.k_kvarn_stage;
+        hdesc.v_kvarn_stage = st.v_kvarn_stage;
+        hdesc.kvarn_meta = st.kvarn_meta;
+        hdesc.k_bits = (uint8_t) st.kv_kvarn_k_bits;
+        hdesc.v_bits = (uint8_t) st.kv_kvarn_v_bits;
+        hdesc.n_head_kv = (uint8_t) s.n_head_kv;
+        hdesc.page_size = (uint8_t) s.page_size;
+        cudaMemcpy(st.kvarn_desc, &hdesc, sizeof(hdesc), cudaMemcpyHostToDevice);
+        strata::kernels::kv_kvarn_rewind(st.kvarn_meta, 0, nullptr);
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -1414,7 +1461,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const bool lazy = p.mode == 1 && kv_host_lazy_env();
         const uint64_t pg = strata::core::kv_lazy_page_size();
-        const uint64_t raw_bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st));
+        const uint64_t raw_bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st),
+                                                                                      st.kv_kvarn_k_bits, st.kv_kvarn_v_bits);
         const uint64_t bytes = lazy ? ((raw_bytes + 4 * pg + pg - 1) / pg * pg) : (raw_bytes + 4 * 256);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
@@ -1452,7 +1500,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             dst = hc.take<T>(count);
             if (lazy) g_kv_lazy.back().arrays.push_back({reinterpret_cast<uint8_t*>(dst), count * sizeof(T) / (uint64_t) pages});
         };
-        if (st.kv_hybrid) {
+        if (st.kv_kvarn) {
+            take(st.host.k_kvarn, (uint64_t) pages * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_k_bits));
+            take(st.host.v_kvarn, (uint64_t) pages * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_v_bits));
+            take(st.host.kvarn_tok_meta, (uint64_t) pages * (strata::kernels::kv_kvarn_block_tok_meta_bytes(s) / sizeof(uint16_t)));
+            st.host.kvarn_k_bits = (uint8_t) st.kv_kvarn_k_bits;
+            st.host.kvarn_v_bits = (uint8_t) st.kv_kvarn_v_bits;
+        } else if (st.kv_hybrid) {
             take(st.host.k_q, hrows * s.head_dim);
             take(st.host.k_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
             take(st.host.v_q4, hrows * q4_row);
@@ -1530,7 +1584,17 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const int64_t live_slots = ep != nullptr ? pool_slots_mapped(*ep) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
     const size_t scale_rows = (ep != nullptr && ep->slot_mode) ? (size_t) st.n_slots * s.n_head_kv * s.page_size : rows;
-    if (st.kv_hybrid) {
+    if (st.kv_kvarn) {
+        if (live_slots > 0) {
+            cudaMemsetAsync(st.k_kvarn, 0, (size_t) ((uint64_t) live_slots * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_k_bits)), cs);
+            cudaMemsetAsync(st.v_kvarn, 0, (size_t) ((uint64_t) live_slots * strata::kernels::kv_kvarn_block_code_bytes(s, st.kv_kvarn_v_bits)), cs);
+            cudaMemsetAsync(st.kvarn_tok_meta, 0, (size_t) ((uint64_t) live_slots * strata::kernels::kv_kvarn_block_tok_meta_bytes(s)), cs);
+        }
+        cudaMemsetAsync(st.kvarn_grp_meta, 0, (size_t) strata::kernels::kv_kvarn_grp_meta_bytes(s, st.max_cells), cs);
+        cudaMemsetAsync(st.k_kvarn_stage, 0, (size_t) strata::kernels::kv_kvarn_stage_elems(s) * sizeof(uint16_t), cs);
+        cudaMemsetAsync(st.v_kvarn_stage, 0, (size_t) strata::kernels::kv_kvarn_stage_elems(s) * sizeof(uint16_t), cs);
+        strata::kernels::kv_kvarn_rewind(st.kvarn_meta, 0, stream);
+    } else if (st.kv_hybrid) {
         if (rows > 0) {
             cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
             cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -1572,10 +1636,21 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     }
 }
 
+void qsa_kv_kvarn_rewind(const QsaState& st, int64_t upto_cells, void* stream) {
+    if (!st.kv_kvarn || st.kvarn_meta == nullptr) return;
+    const strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+    const strata::kernels::KvarnBlockPtrs host =
+        st.kv_mode == 1 ? strata::kernels::kv_kvarn_ptrs(st.host) : strata::kernels::KvarnBlockPtrs{};
+    strata::kernels::kv_kvarn_rewind_state(st.kvarn_desc, host, st.k_kvarn_stage, st.v_kvarn_stage,
+                                           st.kvarn_meta, st.page_table, upto_cells, s, stream);
+}
+
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
+    if (st.kv_kvarn) {
+        pools.kvarn = st.kvarn_desc;
+    } else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
@@ -1585,6 +1660,11 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+    if (st.kv_kvarn) {
+        strata::kernels::kv_stream_resolve_kvarn(st.map, qsa_kvarn_vram_hostpools(st), st.host, ids, steps, n_q, cap,
+                                                 qsa_shapes(g), stream);
+        return;
+    }
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }
@@ -1805,7 +1885,12 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
     strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
-if (st.kv_q4) {
+if (st.kv_kvarn) {
+    strata::kernels::kv_kvarn_append_step(qsa_kvarn_vram(st), st.kvarn_grp_meta, st.k_kvarn_stage, st.v_kvarn_stage,
+                                          st.kvarn_meta, st.page_table, st.step, b.kcur, b.vcur,
+                                          st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, stream,
+                                          strata::kernels::kv_kvarn_ptrs(st.host));
+} else if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
@@ -1860,6 +1945,9 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s,
                                            b.v_scratch, b.v_scratch, stream);
     }
+    else if (st.kv_kvarn)
+        strata::kernels::kv_kvarn_gather_step(st.kvarn_desc, st.page_table, b.ids, st.step, cap, s,
+                                              b.k_scratch, b.v_scratch, stream);
     else if (st.kv_q4) strata::kernels::kv_gather_q4_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch, stream);
     else if (st.kv_int8) kv_gather_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, b.ids, st.step, cap, s,                                 b.k_scratch, b.v_scratch, stream);
     else kv_gather_step(st.k_pool, st.v_pool, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch,                   stream);

@@ -40,6 +40,8 @@ inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
 /// Orthonormal Fast Walsh-Hadamard Transform of rows of 256 floats (scale 1/16): its own inverse.
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream);
 inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fwht256_cuda(data, data, n_rows, stream); }
+/// Fused in-place FWHT256 of two equal-sized buffers (`a` and `b`, each `n_rows` rows of 256 floats) in one launch.
+void fwht256_inplace_pair_cuda(float* a, float* b, int64_t n_rows, void* stream);
 
 /// Append the (already rotated) cell at step[kStepPos]. With a host copy (KV streaming) it is written there too,
 /// and to VRAM only if its block is resident.

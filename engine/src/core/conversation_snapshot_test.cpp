@@ -650,7 +650,7 @@ int main() {
             if (mode==2 && upto>0) {
                 const auto s=qsa_real_shapes();
                 const int64_t b1=(upto+s.page_size-1)/s.page_size,b0=std::max<int64_t>(0,b1-f.state.n_slots);
-                const size_t block=kv_block_bytes(s,fmt)/2;
+                const size_t block=kv_block_bytes(s,fmt,f.state.kv_kvarn_k_bits,f.state.kv_kvarn_v_bits)/2;
                 // Codes and scales are separate in INT8; check code bytes here.
                 const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
                 const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;

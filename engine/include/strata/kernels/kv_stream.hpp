@@ -22,6 +22,7 @@
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/kv_kvarn.hpp"   // KvarnBlockPtrs (round 3 build fix)
 
 #include <cstdint>
 
@@ -38,14 +39,23 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    uint8_t* k_kvarn = nullptr;      ///< kvarn mode: token-major 4-cell-blocked K codes
+    uint8_t* v_kvarn = nullptr;      ///< kvarn mode: token-major 4-cell-blocked V codes
+    uint16_t* kvarn_tok_meta = nullptr; ///< kvarn mode: per-token {K.other, 0, V.scale, V.zp}
+    uint8_t kvarn_k_bits = 5;
+    uint8_t kvarn_v_bits = 5;
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_kvarn != nullptr; }
 };
+
+inline KvarnBlockPtrs kv_kvarn_ptrs(const KvHostPools& h) {
+    return KvarnBlockPtrs{h.k_kvarn, h.v_kvarn, h.kvarn_tok_meta};
+}
 
 /// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, and
 /// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`).
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)  kKvHybrid is 3, the number conversation snapshots
 /// already give K8V4.
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvKvarn = 4 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
 /// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose
@@ -89,6 +99,11 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// KVarN variant of kv_stream_resolve (takes host-side VRAM block pointers because QsaAttnPools::kvarn is device-resident).
+void kv_stream_resolve_kvarn(const KvStreamMap& m, const KvHostPools& vram_slots, const KvHostPools& host,
+                             const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                             const QsaShapes& s, void* stream);
+
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
 /// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.
@@ -97,6 +112,7 @@ struct KvResolveGroups {
     KvStreamMap  map[kKvResolveMaxGroups] = {};
     QsaAttnPools slots[kKvResolveMaxGroups] = {};
     KvHostPools  host[kKvResolveMaxGroups] = {};
+    KvHostPools  vram_kvarn[kKvResolveMaxGroups] = {};
     int fmt[kKvResolveMaxGroups] = {};
     int first[kKvResolveMaxGroups] = {};
     int ntok[kKvResolveMaxGroups] = {};
@@ -125,6 +141,12 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                         const QsaShapes& s, void* stream);
 
+/// KVarN host<->staging DMA helpers for 4-cell token-major blocks (k_kvarn, v_kvarn, kvarn_tok_meta).
+void kv_stage_from_host_kvarn(const KvHostPools& stage, const KvHostPools& host, int64_t n_blocks,
+                              const QsaShapes& s, void* stream);
+void kv_unstage_to_host_kvarn(const KvHostPools& stage, const KvHostPools& host, int64_t b0, int64_t b1,
+                              const QsaShapes& s, void* stream);
+
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;
     bool overflow = false;
@@ -134,6 +156,6 @@ struct KvStreamCounters {
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
 /// Bytes of one block (page) of K and V together.
-uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
+uint64_t kv_block_bytes(const QsaShapes& s, int fmt, int kvarn_k_bits, int kvarn_v_bits);
 
 }  // namespace strata::kernels

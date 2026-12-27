@@ -155,6 +155,7 @@ def kqp_metal_coalesce(env: dict, *, platform_name: str | None = None) -> bool:
     return True
 
 
+from serve.chat_seats import ChatSeats
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
     Detokenizer,
     NO_LINE,
@@ -465,6 +466,90 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
         except OSError:
             pass
     return Path(vision_dir) / name
+
+
+class CombinedPictures:
+    """The combined picture files (combined_embeddings_path).  On Windows an idle one is kept, so a chat that sends the same
+    pictures with every request writes them once: written again per request they reached the SSD all the same (0.5 TB in
+    12.5 h on the 4090 laptop, 12-22), and a chat that adds a picture has only that one written, at the end of its
+    idle file (each new 2 MB picture rewrote 185 MB there).  Elsewhere the file goes with its last request, as before (/dev/shm is RAM).
+    A file a request still uses is never deleted."""
+    KEEP_IDLE = 4 if os.name == "nt" else 0
+
+    def __init__(self):
+        self.lock = threading.RLock()                 # (release() runs in a generator's finally: also when it is collected)
+        self.files: dict[tuple, list] = {}            # sources -> [path, requests using it], least recently used first
+
+    def acquire(self, vision_dir: Path, sources: list) -> Path:
+        key = tuple(str(p) for p in sources)          # (each name is the hash of its picture)
+        with self.lock:
+            entry = self.files.pop(key, None)
+            if entry is not None and (not entry[0].is_file() or entry[1] <= 0 and entry[0].stat().st_size != entry[2]):
+                self._unlink(entry[0])                # gone, or changed by another program
+                entry = None
+            if entry is None:
+                entry = self._extend(vision_dir, key)
+            if entry is None:
+                path = combined_embeddings_path(vision_dir, sum(Path(p).stat().st_size for p in sources))
+                try:
+                    write_temporary(path, sources)
+                    entry = [path, 0, path.stat().st_size]
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
+            entry[1] += 1
+            self.files[key] = entry
+            return entry[0]
+
+    def _extend(self, vision_dir: Path, key: tuple) -> list | None:
+        """The idle file with the most of `key`'s first pictures, renamed and with the rest added; None: write a new one."""
+        old = max((k for k, e in self.files.items() if e[1] <= 0 and k == key[:len(k)]), key=len, default=None)
+        if old is None:
+            return None
+        path, _, size = self.files.pop(old)
+        new = Path(vision_dir) / f"req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            if path.stat().st_size != size:
+                raise OSError("not the size it was written with")
+            path.rename(new)                          # (fails while another program has it open)
+            with open(new, "ab") as f:
+                for p in key[len(old):]:
+                    f.write(Path(p).read_bytes())
+            return [new, 0, new.stat().st_size]
+        except OSError:
+            if not self._unlink(path):                # held by another program: tried again at a later release
+                self.files[old] = [path, 0, size]
+            self._unlink(new)
+            return None
+        except BaseException:                         # (no memory for a picture, say: the renamed file is tracked nowhere)
+            self._unlink(new)
+            raise
+
+    def release(self, path) -> None:
+        with self.lock:
+            entry = next((e for e in self.files.values() if e[0] == Path(path)), None)
+            if entry is None:                         # not one of these (another reader's file), or replaced meanwhile
+                self._unlink(Path(path))
+                return
+            entry[1] -= 1
+            key = next(k for k, e in self.files.items() if e is entry)
+            self.files[key] = self.files.pop(key)     # most recently used last
+            idle = [k for k, e in self.files.items() if e[1] <= 0]
+            for k in idle[:max(0, len(idle) - self.KEEP_IDLE)]:
+                if self._unlink(self.files[k][0]):
+                    del self.files[k]
+
+    @staticmethod
+    def _unlink(path: Path) -> bool:
+        """False: another program holds the file (Windows); an idle one is tried again at the next release."""
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+
+COMBINED_PICTURES = CombinedPictures()
 
 
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
@@ -1189,6 +1274,10 @@ class StrataEngine:
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+        if "seats" not in self.__dict__:
+            self.seats = ChatSeats(self.TURN_ID)        # which chats keep a slot when there are more of them than slots
+        with self.slot_cv:
+            self.seats.reset(self.batch)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -2323,6 +2412,38 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    def _generate_seated(self, ids, max_new, sampling, cancel, embeddings):
+        """generate_batched once this request's chat has one of the places (chat_seats.py: as many as slots)."""
+        came = beat = time.monotonic()
+        with self.slot_cv:
+            request = self.seats.arrive(list(ids), came, getattr(cancel, "_strata_seat", None))
+        try:
+            while True:
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                with self.slot_cv:
+                    # (an engine that is gone gives no place: generate_batched says so)
+                    if self.seats.sit(request, time.monotonic()) or not self.alive() and not getattr(self, "starting", False):
+                        break
+                    # (its time has come: it looks often, the pauses of a fast chat are short)
+                    self.slot_cv.wait(timeout=0.5 if time.monotonic() - came < self.seats.WAIT_S else self.seats.PASS_GAP_S)
+                if cancel.is_set():
+                    return
+                if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as _take_control's
+                    beat = time.monotonic()
+                    yield None
+            cancel._strata_seat = request.seat          # a later pass of this request goes on without waiting
+            waited = time.monotonic() - came
+            if waited >= 1.0:
+                print(f"[strata] parallel: a chat ({len(ids)} tokens) waited {waited:.0f} s for a place "
+                      f"({self.batch} chats keep theirs)", flush=True)
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+        finally:
+            with self.slot_cv:
+                self.seats.leave(request, time.monotonic())
+                self.slot_cv.notify_all()
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -2948,7 +3069,10 @@ class StrataEngine:
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            if self.batch > 1 and len(ids) >= self.SIDE_REQUEST_MIN and self.TURN_ID in ids:
+                yield from self._generate_seated(ids, max_new, sampling, cancel, embeddings)
+            else:                                        # (a title or another small request never waits for a place; no turn token: whose next turn it is cannot be told)
+                yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
@@ -3767,9 +3891,11 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    CACHE_IMAGES = 256
+
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
+        """The caller holds self.lock; keep at most CACHE_IMAGES images once no batch still needs their paths."""
+        while len(self.cache) > self.CACHE_IMAGES:
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
 
@@ -3847,7 +3973,7 @@ class Vision:
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if len(self.cache) <= self.CACHE_IMAGES:
                         break
                     if str(self.cache[old][0]) not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
@@ -6197,7 +6323,9 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
+        old, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        if old is not None:                           # prepare() again before a run (a retry): the first one's file goes back
+            COMBINED_PICTURES.release(old)
         self.embeddings.keys = None
         images = images_of(messages)
         had_images = bool(images)
@@ -6350,13 +6478,11 @@ class Service:
                 # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-                self.embeddings.path = combined             # first, so a half-written one is found as well
+                self.embeddings.path = COMBINED_PICTURES.acquire(self.vision.dir, [p for p, _ in encoded])
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
                 self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -6490,7 +6616,7 @@ class Service:
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
-            Path(path).unlink(missing_ok=True)
+            COMBINED_PICTURES.release(path)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
 
@@ -7303,7 +7429,7 @@ class Service:
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
-                Path(emb).unlink(missing_ok=True)
+                COMBINED_PICTURES.release(emb)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")

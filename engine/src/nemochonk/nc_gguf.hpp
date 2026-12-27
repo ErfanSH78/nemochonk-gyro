@@ -299,20 +299,23 @@ inline void dequant_q5_k_block(const uint8_t* b, float* out) noexcept {
 }
 
 // Q6_K, 210 B / 256 elements: ql[128] (4 low bits), qh[64] (2 high bits), 16 int8 scales (one per 16 elements), d (fp16) at byte 208.
-// Element e: half h = e/128, quarter s = (e%128)/32, lane l = e%32.  Low bits: ql[64h + l + 32*(s&1)], low nibble for s<2 and high nibble for s>=2.
-// High bits: (qh[32h + l] >> 2s) & 3.  Scale: sc[8h + l/16 + 2s].
+// 256 values: 6-bit codes (low nibbles in b[0..127], high bit pairs in b[128..191]) times 16 scales. Loops the compiler can vectorize: every token's
+// input row is unpacked here while the cards wait for it.
 inline void dequant_q6_k_block(const uint8_t* b, float* out) noexcept {
     const uint8_t* ql = b;
     const uint8_t* qh = b + 128;
     const int8_t*  sc = reinterpret_cast<const int8_t*>(b + 192);
     const float d = fp16_to_f32(rd_u16(b + 208));
-    for (int e = 0; e < 256; ++e) {
-        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
-        const uint8_t lo_byte = ql[(h << 6) + l + ((s & 1) << 5)];
-        const int lo = (s < 2) ? (lo_byte & 0x0F) : (lo_byte >> 4);
-        const int hi = (qh[(h << 5) + l] >> (2 * s)) & 3;
-        const int q = (lo | (hi << 4)) - 32;
-        out[e] = d * (float)sc[(h << 3) + (l >> 4) + 2 * s] * (float)q;
+    for (int h = 0; h < 2; ++h, ql += 64, qh += 32, sc += 8, out += 128) {
+        int8_t q[128];
+        for (int i = 0; i < 32; ++i) q[i]      = (int8_t)(((ql[i] & 15)      | ((qh[i] & 3) << 4)) - 32);
+        for (int i = 0; i < 32; ++i) q[32 + i] = (int8_t)(((ql[32 + i] & 15) | (((qh[i] >> 2) & 3) << 4)) - 32);
+        for (int i = 0; i < 32; ++i) q[64 + i] = (int8_t)(((ql[i] >> 4)      | (((qh[i] >> 4) & 3) << 4)) - 32);
+        for (int i = 0; i < 32; ++i) q[96 + i] = (int8_t)(((ql[32 + i] >> 4) | ((qh[i] >> 6) << 4)) - 32);
+        for (int k = 0; k < 8; ++k) {
+            const float f = d * (float)sc[k];
+            for (int i = 0; i < 16; ++i) out[16 * k + i] = f * (float)q[16 * k + i];
+        }
     }
 }
 

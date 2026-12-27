@@ -17,6 +17,7 @@
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
 #define STRATA_Q81_FASTMATH_DIV
@@ -134,22 +135,207 @@ __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_
     return o;
 }
 
+// Single-round FP32 KVarN decode matching kv_kvarn_decode8 bit-for-bit after one __float2half_rn round (R4-S1).
+// Pure register intrinsics (zero local arrays, zero spills) for sm_75 and sm_89+.
+__device__ __forceinline__ uint32_t kvarn_h2_to_u32(__half2 h) {
+    return (uint32_t) __half_as_ushort(__low2half(h)) | ((uint32_t) __half_as_ushort(__high2half(h)) << 16);
+}
+__device__ __forceinline__ __half2 kvarn_u32_to_h2(uint32_t u) {
+    return __halves2half2(__ushort_as_half((uint16_t) (u & 0xFFFFu)), __ushort_as_half((uint16_t) (u >> 16)));
+}
+__device__ __forceinline__ uint32_t kvarn_pair_k_h2(uint32_t q0, uint32_t q1,
+                                                    uint32_t ks_u, uint32_t kz_u, float k_oth) {
+    const float2 ks = __half22float2(kvarn_u32_to_h2(ks_u));
+    const float2 kz = __half22float2(kvarn_u32_to_h2(kz_u));
+    const float f0 = fmaf((float) q0, ks.x, kz.x) * k_oth;
+    const float f1 = fmaf((float) q1, ks.y, kz.y) * k_oth;
+    return kvarn_h2_to_u32(__floats2half2_rn(f0, f1));
+}
+__device__ __forceinline__ uint32_t kvarn_pair_v_h2(uint32_t q0, uint32_t q1,
+                                                    float v_sc, float v_zp, uint32_t vo_u) {
+    const float2 vo = __half22float2(kvarn_u32_to_h2(vo_u));
+    const float f0 = fmaf((float) q0, v_sc, v_zp) * vo.x;
+    const float f1 = fmaf((float) q1, v_sc, v_zp) * vo.y;
+    return kvarn_h2_to_u32(__floats2half2_rn(f0, f1));
+}
+
+template <bool IS_V>
+__device__ __forceinline__ uint4 kvarn_decode8_codes(uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3,
+                                                     uint32_t q4, uint32_t q5, uint32_t q6, uint32_t q7,
+                                                     const uint16_t* __restrict__ gm, int di,
+                                                     float k_oth, float v_sc, float v_zp) {
+    if constexpr (IS_V) {
+        const uint4 vo = __ldg(reinterpret_cast<const uint4*>(gm + 2 * KVARN_RECORD_DIM + di));
+        return make_uint4(kvarn_pair_v_h2(q0, q1, v_sc, v_zp, vo.x),
+                          kvarn_pair_v_h2(q2, q3, v_sc, v_zp, vo.y),
+                          kvarn_pair_v_h2(q4, q5, v_sc, v_zp, vo.z),
+                          kvarn_pair_v_h2(q6, q7, v_sc, v_zp, vo.w));
+    } else {
+        // Stream two uint2 pairs instead of holding both uint4 ks/kz live (saves 4 peak regs on sm_75).
+        const uint2 ks0 = __ldg(reinterpret_cast<const uint2*>(gm + di));
+        const uint2 kz0 = __ldg(reinterpret_cast<const uint2*>(gm + KVARN_RECORD_DIM + di));
+        const uint32_t h0 = kvarn_pair_k_h2(q0, q1, ks0.x, kz0.x, k_oth);
+        const uint32_t h1 = kvarn_pair_k_h2(q2, q3, ks0.y, kz0.y, k_oth);
+        const uint2 ks1 = __ldg(reinterpret_cast<const uint2*>(gm + di + 4));
+        const uint2 kz1 = __ldg(reinterpret_cast<const uint2*>(gm + KVARN_RECORD_DIM + di + 4));
+        const uint32_t h2 = kvarn_pair_k_h2(q4, q5, ks1.x, kz1.x, k_oth);
+        const uint32_t h3 = kvarn_pair_k_h2(q6, q7, ks1.y, kz1.y, k_oth);
+        return make_uint4(h0, h1, h2, h3);
+    }
+}
+
+// Word-aligned, streaming decoder for 32 contiguous KVarN dims (d_in0 in {0, 32, 64, 96}):
+// stores each decoded uint4 straight to shared memory via `store(k, v)` so only 2 code words and
+// 4 output regs are live at once (R4-S2: eliminates register spill under __launch_bounds__(128, 3)).
+template <bool IS_V, int BITS, typename StoreFn>
+__device__ __forceinline__ void kvarn_decode32_store(const uint8_t* __restrict__ codes_row,
+                                                     const uint16_t* __restrict__ gm,
+                                                     float k_oth, float v_sc, float v_zp,
+                                                     int d_in0, StoreFn&& store) {
+    if constexpr (BITS == 5) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(codes_row + (d_in0 >> 5) * 20);
+        auto dec5 = [&](uint32_t lo, uint32_t hi8, int di) -> uint4 {
+            return kvarn_decode8_codes<IS_V>(
+                (lo >> 0) & 31u, (lo >> 5) & 31u, (lo >> 10) & 31u, (lo >> 15) & 31u,
+                (lo >> 20) & 31u, (lo >> 25) & 31u, ((lo >> 30) | (hi8 << 2)) & 31u, (hi8 >> 3) & 31u,
+                gm, di, k_oth, v_sc, v_zp);
+        };
+        const uint32_t w0 = __ldg(p32 + 0);
+        const uint32_t w1 = __ldg(p32 + 1);
+        store(0, dec5(w0, w1 & 0xFFu, d_in0 + 0));
+        const uint32_t w2 = __ldg(p32 + 2);
+        store(1, dec5((w1 >> 8) | (w2 << 24), (w2 >> 8) & 0xFFu, d_in0 + 8));
+        const uint32_t w3 = __ldg(p32 + 3);
+        store(2, dec5((w2 >> 16) | (w3 << 16), (w3 >> 16) & 0xFFu, d_in0 + 16));
+        const uint32_t w4 = __ldg(p32 + 4);
+        store(3, dec5((w3 >> 24) | (w4 << 8), w4 >> 24, d_in0 + 24));
+    } else if constexpr (BITS == 6) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(codes_row + (d_in0 >> 5) * 24);
+        auto dec6 = [&](uint32_t lo, uint32_t hi16, int di) -> uint4 {
+            return kvarn_decode8_codes<IS_V>(
+                (lo >> 0) & 63u, (lo >> 6) & 63u, (lo >> 12) & 63u, (lo >> 18) & 63u,
+                (lo >> 24) & 63u, ((lo >> 30) | (hi16 << 2)) & 63u, (hi16 >> 4) & 63u, (hi16 >> 10) & 63u,
+                gm, di, k_oth, v_sc, v_zp);
+        };
+        const uint32_t w0 = __ldg(p32 + 0);
+        const uint32_t w1 = __ldg(p32 + 1);
+        store(0, dec6(w0, w1 & 0xFFFFu, d_in0 + 0));
+        const uint32_t w2 = __ldg(p32 + 2);
+        store(1, dec6((w1 >> 16) | (w2 << 16), w2 >> 16, d_in0 + 8));
+        const uint32_t w3 = __ldg(p32 + 3);
+        const uint32_t w4 = __ldg(p32 + 4);
+        store(2, dec6(w3, w4 & 0xFFFFu, d_in0 + 16));
+        const uint32_t w5 = __ldg(p32 + 5);
+        store(3, dec6((w4 >> 16) | (w5 << 16), w5 >> 16, d_in0 + 24));
+    } else {
+        const uint4 u = __ldg(reinterpret_cast<const uint4*>(codes_row + (d_in0 >> 5) * 16));
+        auto dec4 = [&](uint32_t w, int di) -> uint4 {
+            return kvarn_decode8_codes<IS_V>(
+                (w >> 0) & 15u, (w >> 4) & 15u, (w >> 8) & 15u, (w >> 12) & 15u,
+                (w >> 16) & 15u, (w >> 20) & 15u, (w >> 24) & 15u, (w >> 28) & 15u,
+                gm, di, k_oth, v_sc, v_zp);
+        };
+        store(0, dec4(u.x, d_in0 + 0));
+        store(1, dec4(u.y, d_in0 + 8));
+        store(2, dec4(u.z, d_in0 + 16));
+        store(3, dec4(u.w, d_in0 + 24));
+    }
+}
+
+template <bool IS_V, typename StoreFn>
+__device__ __forceinline__ void kvarn_decode32_dispatch_store(int bits, const uint8_t* __restrict__ codes_row,
+                                                              const uint16_t* __restrict__ gm,
+                                                              float k_oth, float v_sc, float v_zp,
+                                                              int d_in0, StoreFn&& store) {
+    if (bits == 5) {
+        kvarn_decode32_store<IS_V, 5>(codes_row, gm, k_oth, v_sc, v_zp, d_in0, store);
+    } else if (bits == 6) {
+        kvarn_decode32_store<IS_V, 6>(codes_row, gm, k_oth, v_sc, v_zp, d_in0, store);
+    } else {
+        kvarn_decode32_store<IS_V, 4>(codes_row, gm, k_oth, v_sc, v_zp, d_in0, store);
+    }
+}
+
+// Decode K (IS_V=false) or V (IS_V=true) for 32 selected KVarN cells into FP16 shared-memory rows (mode 6 / sm_75).
+// 128 threads -> 4 threads per cell (c = t >> 2, sub = t & 3); each thread decodes 64 contiguous dims via two
+// word-aligned 32-dim SIMD calls (zero local arrays, zero byte loads).
+// Follows Anbeeld/beellama.cpp (MIT license) and the KVarN paper (exact FP16 sink/tail + 4/5/6-bit sealed tiles).
+template <bool IS_V, int ROW_STRIDE>
+__device__ __forceinline__ void kvarn_gather_side(const KvarnAttnPool& kp, const long long* __restrict__ rows,
+                                                  __half (*dst)[ROW_STRIDE], int kvh, int n_kv_heads,
+                                                  int page_size, int t) {
+    const int c = t >> 2;
+    const int sub = t & 3;
+    const int d0 = sub * 64;
+    uint4* dst4 = reinterpret_cast<uint4*>(&dst[c][d0]);
+    const long long r = rows[c];
+    if (r < 0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst4[j] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const int cell = (int) (r >> 32);
+    const int phys = (int) (unsigned int) (r & 0xFFFFFFFFLL);
+    const int g = cell >> 7;
+    const int tok = cell & (KVARN_GROUP - 1);
+    int stg_slot = 0;
+    if (kv_kvarn_is_exact(kp.kvarn_meta, g, stg_slot)) {
+        const uint16_t* stg = IS_V ? kp.v_kvarn_stage : kp.k_kvarn_stage;
+        const size_t off = ((((size_t) stg_slot * KVARN_GROUP + (size_t) tok) * (size_t) n_kv_heads + (size_t) kvh) *
+                            (size_t) HD) + (size_t) d0;
+        const uint4* src4 = reinterpret_cast<const uint4*>(stg + off);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst4[j] = __ldg(src4 + j);
+        return;
+    }
+    const int bits = IS_V ? (int) kp.v_bits : (int) kp.k_bits;
+    const int slices = HD / KVARN_RECORD_DIM;
+    const int sl = sub >> 1;
+    const int d_in0 = (sub & 1) * 64;
+    const int tok_in_blk = cell & (page_size - 1);
+    const size_t row_idx = (((size_t) phys * (size_t) page_size + (size_t) tok_in_blk) * (size_t) n_kv_heads +
+                            (size_t) kvh) * (size_t) slices + (size_t) sl;
+    const uint8_t* codes_row = (IS_V ? kp.v_kvarn : kp.k_kvarn) + row_idx * (size_t) kv_kvarn_slice_bytes(bits);
+    const uint32_t* tm32 = reinterpret_cast<const uint32_t*>(kp.kvarn_tok_meta + row_idx * 4);
+    const size_t g_off = (((size_t) g * (size_t) n_kv_heads + (size_t) kvh) * (size_t) slices + (size_t) sl) *
+                         (size_t) (3 * KVARN_RECORD_DIM);
+    const uint16_t* gm = kp.kvarn_grp_meta + g_off;
+    float k_oth = 0.0f, v_sc = 0.0f, v_zp = 0.0f;
+    if constexpr (IS_V) {
+        const uint32_t vw = __ldg(tm32 + 1);
+        v_sc = __half2float(__ushort_as_half((uint16_t) (vw & 0xFFFFu)));
+        v_zp = __half2float(__ushort_as_half((uint16_t) (vw >> 16)));
+    } else {
+        const uint32_t kw = __ldg(tm32 + 0);
+        k_oth = __half2float(__ushort_as_half((uint16_t) (kw & 0xFFFFu)));
+    }
+    kvarn_decode32_dispatch_store<IS_V>(bits, codes_row, gm, k_oth, v_sc, v_zp, d_in0,
+                                        [&](int k, uint4 v) { dst4[k] = v; });
+    kvarn_decode32_dispatch_store<IS_V>(bits, codes_row, gm, k_oth, v_sc, v_zp, d_in0 + 32,
+                                        [&](int k, uint4 v) { dst4[4 + k] = v; });
+}
+
 template <int KV_MODE, bool PF = false>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5, __half, int8_t>::type;
+    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5 || KV_MODE == 6, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
-    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5 || KV_MODE == 6) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    // Mode 6 (KVarN): single-FP16 Q and unit scales drop ql (8.4 KiB) and ks/vs (1.0 KiB) -> 27.3 KiB total,
+    // fitting 2 blocks/SM inside sm_75's 64 KiB shared memory (REVIEW-r3 S1) and 3 blocks/SM on sm_89.
+    static constexpr int QL_H = KV_MODE == 6 ? 1 : 16;
+    static constexpr int QL_W = KV_MODE == 6 ? 8 : QS;
+    static constexpr int SC_CH = KV_MODE == 6 ? 1 : CH;
     __half qh[16][QS];
-    __half ql[16][QS];
+    __half ql[QL_H][QL_W];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
     // after the scores (prompt_attn_kernel).  37.9 -> 29.2 KB: two blocks fit an SM's 64 KB on Turing instead of one.
     struct Rows { KElem k[CH][KROW]; VElem v[CH][VROW]; };
     struct SharedRows { union { KElem k[CH][KROW]; VElem v[CH][VROW]; }; };
-    typename std::conditional<KV_MODE == 1 && PF, SharedRows, Rows>::type kv;
-    float ks[CH][NG];
-    float vs[CH][NG];
+    typename std::conditional<(KV_MODE == 1 && PF) || KV_MODE == 6, SharedRows, Rows>::type kv;
+    float ks[SC_CH][NG];
+    float vs[SC_CH][NG];
     float s[16][CH + 1];
     float qmax[THREADS / 32];
     float alpha[16];
@@ -192,7 +378,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
         S.qh[h][d] = hi;
-        S.ql[h][d] = __float2half_rn(x - __half2float(hi));
+        if constexpr (KV_MODE != 6) S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
 
@@ -249,15 +435,24 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             long long r = -1;
             if (t < nh) {
                 const int cell = ids[c0 + t];
-                const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (cell >= 0) {
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) {
+                        if constexpr (KV_MODE == 6) r = ((long long) cell << 32) | (long long) (unsigned int) page;
+                        else r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                    }
+                }
             }
             S.row[t] = r;
         }
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 6) {
+            // KVarN: decode K into S.kv.k before scores; V is decoded into the shared union S.kv.v after scores.
+            const KvarnAttnPool kp = *p.kvarn;
+            kvarn_gather_side<false>(kp, S.row, S.kv.k, kvh, n_kv_heads, page_size, t);
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -369,45 +564,67 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int cb = (warp + 4 * nt) * 8;
             float sc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int g = 0; g < NG; ++g) {
-                float tg[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int g = 0; g < (KV_MODE == 6 ? 1 : NG); ++g) {
+                if constexpr (KV_MODE == 6) {
+                    // Mode 6: unit scales and single-FP16 Q -> accumulate directly into sc across all 16 k-steps.
 #pragma unroll
-                for (int kk = 0; kk < KPG; ++kk) {
-                    const int k0 = (g * KPG + kk) * 16;
-                    uint32_t ah[4], al[4], b[2];
-                    ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
-                    ah[1] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]);
-                    ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
-                    ah[3] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig + 8]);
-                    al[0] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig]);
-                    al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
-                    al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
-                    al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0 && KV_MODE != 5) {   // modes 1 and 3: the K side is INT8 codes
-                        b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
-                        b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
-                    } else {
+                    for (int kk = 0; kk < HD / 16; ++kk) {
+                        const int k0 = kk * 16;
+                        uint32_t ah[4], b[2];
+                        ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
+                        ah[1] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]);
+                        ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
+                        ah[3] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig + 8]);
                         b[0] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]);
                         b[1] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]);
+                        mma16816(sc, ah, b);
                     }
-                    mma16816(tg, ah, b);
+                } else {
+                    float tg[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                    for (int kk = 0; kk < KPG; ++kk) {
+                        const int k0 = (g * KPG + kk) * 16;
+                        uint32_t ah[4], al[4], b[2];
+                        ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
+                        ah[1] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]);
+                        ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
+                        ah[3] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig + 8]);
+                        al[0] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig]);
+                        al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
+                        al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
+                        al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
+                        if constexpr (KV_MODE != 0 && KV_MODE != 5) {   // modes 1, 3, 4: the K side is INT8 codes
+                            b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
+                            b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
+                        } else {
+                            b[0] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]);
+                            b[1] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]);
+                        }
+                        mma16816(tg, ah, b);
 #ifndef D1_NO_QLO
-                    mma16816(tg, al, b);
+                        mma16816(tg, al, b);
 #endif
+                    }
+                    const float s0 = S.ks[cb + 2 * tig][g], s1 = S.ks[cb + 2 * tig + 1][g];
+                    sc[0] = fmaf(tg[0], s0, sc[0]);
+                    sc[1] = fmaf(tg[1], s1, sc[1]);
+                    sc[2] = fmaf(tg[2], s0, sc[2]);
+                    sc[3] = fmaf(tg[3], s1, sc[3]);
                 }
-                const float s0 = S.ks[cb + 2 * tig][g], s1 = S.ks[cb + 2 * tig + 1][g];
-                sc[0] = fmaf(tg[0], s0, sc[0]);
-                sc[1] = fmaf(tg[1], s1, sc[1]);
-                sc[2] = fmaf(tg[2], s0, sc[2]);
-                sc[3] = fmaf(tg[3], s1, sc[3]);
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            const bool v0 = c < nh && (KV_MODE != 6 || S.row[c] >= 0);
+            const bool v1 = c + 1 < nh && (KV_MODE != 6 || S.row[c + 1] >= 0);
+            S.s[gid][c] = v0 ? sc[0] * qdown : -INFINITY;
+            S.s[gid][c + 1] = v1 ? sc[1] * qdown : -INFINITY;
+            S.s[gid + 8][c] = v0 ? sc[2] * qdown : -INFINITY;
+            S.s[gid + 8][c + 1] = v1 ? sc[3] * qdown : -INFINITY;
         }
         __syncthreads();
+        if constexpr (KV_MODE == 6) {   // scores are done with K: decode V into the shared union before softmax's barrier
+            const KvarnAttnPool kp = *p.kvarn;
+            kvarn_gather_side<true>(kp, S.row, S.kv.v, kvh, n_kv_heads, page_size, t);
+        }
         if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
@@ -458,28 +675,36 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int gi = 0; gi < GPW; ++gi) {
             const int vg = warp * GPW + gi;
-            float vmax = 0.0f;
+            float vup = 16384.0f;
+            if constexpr (KV_MODE == 6) {
+                vdown_g[gi] = 1.0f / 16384.0f;
+            } else {
+                float vmax = 0.0f;
 #pragma unroll
-            for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, fabsf(S.vs[c][vg]));
+                for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, fabsf(S.vs[c][vg]));
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
-            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
-            vdown_g[gi] = vmax * (1.0f / 16384.0f);
+                for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+                vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
+                vdown_g[gi] = vmax * (1.0f / 16384.0f);
+            }
 #pragma unroll
             for (int ks = 0; ks < CH / 16; ++ks) {
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
-                const float w0 = S.vs[cA][vg] * vup, w1 = S.vs[cA + 1][vg] * vup, w2 = S.vs[cB][vg] * vup,
-                            w3 = S.vs[cB + 1][vg] * vup;
+                const float w0 = (KV_MODE == 6 ? 1.0f : S.vs[cA][vg]) * vup;
+                const float w1 = (KV_MODE == 6 ? 1.0f : S.vs[cA + 1][vg]) * vup;
+                const float w2 = (KV_MODE == 6 ? 1.0f : S.vs[cB][vg]) * vup;
+                const float w3 = (KV_MODE == 6 ? 1.0f : S.vs[cB + 1][vg]) * vup;
                 const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
                 const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
                 const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
                 const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
-                uint32_t ah[4], al[4];
+                uint32_t ah[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
                 ah[3] = pack_h2(p12, p13);
-                {
+                uint32_t al[4] = {0u, 0u, 0u, 0u};
+                if constexpr (KV_MODE != 6) {
                     const __half2* h = reinterpret_cast<const __half2*>(ah);
                     float2 f;
                     f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
@@ -505,7 +730,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     }
                     mma16816(tmp[j], ah, b);
 #ifndef D1_NO_PLO
-                    mma16816(tmp[j], al, b);
+                    if constexpr (KV_MODE != 6) mma16816(tmp[j], al, b);
 #endif
                 }
             }
@@ -2805,6 +3030,352 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
     }
 }
 
+// ---- KVarN v3 (G == 8, sm_75+): 1 warp per query, 8.5 KiB shmem (3 blk/SM = 12 warps/SM), zero __syncthreads() ----
+// Transposed layout (16 KV cells on A-rows x 8 query heads on B-cols) eliminates 2x M-row padding and 2x Ozaki passes.
+// Decodes KVarN 4/5/6-bit slices directly into swizzled FP16 shared memory via word-aligned loads + FP16x2 SIMD,
+// then runs hardware ldmatrix.x4 / ldmatrix.x4.trans + mma16816 (works on both sm_75 and sm_89+ with no cp.async).
+__device__ __forceinline__ void ldmatrix_x4_kv(uint32_t* a, uint32_t smem_addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(smem_addr) : "memory");
+#else
+    (void) a; (void) smem_addr; __trap();
+#endif
+}
+__device__ __forceinline__ void ldmatrix_x4_trans_kv(uint32_t* a, uint32_t smem_addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(smem_addr) : "memory");
+#else
+    (void) a; (void) smem_addr; __trap();
+#endif
+}
+__device__ __forceinline__ float rcp_exact_kv(float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    r = fmaf(r, fmaf(-d, r, 1.0f), r);
+    return fmaf(r, fmaf(-d, r, 1.0f), r);
+#else
+    return 1.0f / d;
+#endif
+}
+
+struct SmemKvarnV3 {
+    union __align__(16) WarpBuf {
+        __half kv[V3_BLOCK][V3_SLICE];
+        float ep[8][68];
+    } w[V3_WARPS];
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ void st_shared_v4_kv(uint32_t smem_addr, uint4 v) {
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "r"(smem_addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+#endif
+
+// Decode one 64-dim KVarN slice for 16 cells straight into swizzled FP16 SMEM without holding KvarnAttnPool
+// pointers or a 64-bit generic SMEM pointer live across MMA loops (F1: 0 stack spill on sm_75 at 3 blocks/SM).
+template <bool IS_V>
+__device__ __forceinline__ void kvarn_v3_decode_slice(const KvarnAttnPool* __restrict__ kp,
+                                                      uint32_t smem_slot,
+                                                      int cell, int phys, int kvh, int n_kv_heads,
+                                                      int page_size, int lane, int sl) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int cid = lane >> 1;
+    const int half = lane & 1;
+    const int pc0 = half * 4;
+    const uint32_t row_base = smem_slot + (uint32_t) (cid * (V3_SLICE * 2));
+    auto store_swz = [&](int k, uint4 v) {
+        st_shared_v4_kv(row_base + (uint32_t) (((pc0 + k) ^ (cid & 7)) << 4), v);
+    };
+    if (phys < 0) {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        store_swz(0, z); store_swz(1, z); store_swz(2, z); store_swz(3, z);
+        return;
+    }
+    const int g = cell >> 7;
+    const int tok = cell & (KVARN_GROUP - 1);
+    int stg_slot = 0;
+    if (kv_kvarn_is_exact(kp->kvarn_meta, g, stg_slot)) {
+        const uint16_t* stg = (IS_V ? kp->v_kvarn_stage : kp->k_kvarn_stage);
+        const size_t off = ((((size_t) stg_slot * KVARN_GROUP + (size_t) tok) * (size_t) n_kv_heads + (size_t) kvh) *
+                            (size_t) HD) + (size_t) (sl * V3_SLICE + half * 32);
+        const uint4* src4 = reinterpret_cast<const uint4*>(stg + off);
+        store_swz(0, __ldg(src4 + 0)); store_swz(1, __ldg(src4 + 1));
+        store_swz(2, __ldg(src4 + 2)); store_swz(3, __ldg(src4 + 3));
+        return;
+    }
+    const int sl128 = sl >> 1;
+    const int d_in0 = ((sl & 1) << 6) + (half << 5);
+    const size_t row_idx =
+        ((((size_t) phys * (size_t) page_size + (size_t) (cell & (page_size - 1))) * (size_t) n_kv_heads +
+          (size_t) kvh) * 2ull) + (size_t) sl128;
+    const uint16_t* gm = kp->kvarn_grp_meta +
+                         ((((size_t) g * (size_t) n_kv_heads + (size_t) kvh) * 2ull + (size_t) sl128) *
+                          (size_t) (3 * KVARN_RECORD_DIM));
+    const uint32_t* tm32 = reinterpret_cast<const uint32_t*>(kp->kvarn_tok_meta + row_idx * 4);
+    if constexpr (IS_V) {
+        const int v_bits = (int) __ldg(&kp->v_bits);
+        const uint32_t vw = __ldg(tm32 + 1);
+        const float v_sc = __half2float(__ushort_as_half((uint16_t) (vw & 0xFFFFu)));
+        const float v_zp = __half2float(__ushort_as_half((uint16_t) (vw >> 16)));
+        const uint8_t* cr = kp->v_kvarn + row_idx * (size_t) kv_kvarn_slice_bytes(v_bits);
+        kvarn_decode32_dispatch_store<true>(v_bits, cr, gm, 0.0f, v_sc, v_zp, d_in0, store_swz);
+    } else {
+        const int k_bits = (int) __ldg(&kp->k_bits);
+        const uint32_t kw = __ldg(tm32 + 0);
+        const float k_oth = __half2float(__ushort_as_half((uint16_t) (kw & 0xFFFFu)));
+        const uint8_t* cr = kp->k_kvarn + row_idx * (size_t) kv_kvarn_slice_bytes(k_bits);
+        kvarn_decode32_dispatch_store<false>(k_bits, cr, gm, k_oth, 0.0f, 0.0f, d_in0, store_swz);
+    }
+#else
+    (void) kp; (void) smem_slot; (void) cell; (void) phys; (void) kvh; (void) n_kv_heads;
+    (void) page_size; (void) lane; (void) sl;
+#endif
+}
+
+__global__ void __launch_bounds__(V3_THREADS, 3)
+prompt_attn_kvarn_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                            const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
+                            float* __restrict__ attn, int cap, int n_q_chunk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if constexpr (G != 8) {
+        (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads; (void) page_size; (void) scale_log2;
+        (void) attn; (void) cap; (void) n_q_chunk;
+        return;
+    } else {
+        extern __shared__ __align__(16) unsigned char smem_raw[];
+        SmemKvarnV3& S = *reinterpret_cast<SmemKvarnV3*>(smem_raw);
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int qi = (int) blockIdx.x * V3_WARPS + warp;
+        const int kvh = (int) blockIdx.y;
+        if (qi >= n_q_chunk) return;
+
+        const int n_head = n_kv_heads * G;
+        const float* const q_row = q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        const int32_t* const id_row = ids + (size_t) qi * cap;
+        const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+        const int gid = lane >> 2;
+        const int tig = lane & 3;
+
+        float qm = 0.0f;
+#pragma unroll
+        for (int i = 0; i < (G * HD) / (32 * 4); ++i) {
+            const float4 v = *reinterpret_cast<const float4*>(q_row + (size_t) (i * 32 + lane) * 4);
+            qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+        int qe = 0;
+        if (qm > 0.0f) frexpf(qm, &qe);
+        const float qup = qm > 0.0f ? ldexpf(1.0f, 14 - qe) : 0.0f;
+        const float qdown = qm > 0.0f ? ldexpf(scale_log2, qe - 14) : 0.0f;
+
+        uint32_t qh_reg[HD / 8];
+#pragma unroll
+        for (int i = 0; i < HD / 8; ++i) {
+            const int col = 8 * i + 2 * tig;
+            const float2 v = *reinterpret_cast<const float2*>(q_row + (size_t) gid * HD + col);
+            qh_reg[i] = kvarn_h2_to_u32(__floats2half2_rn(v.x * qup, v.y * qup));
+        }
+
+        float acc[HD / 16][4];
+#pragma unroll
+        for (int dt = 0; dt < HD / 16; ++dt) acc[dt][0] = acc[dt][1] = acc[dt][2] = acc[dt][3] = 0.0f;
+        float m_row0 = -INFINITY, m_row1 = -INFINITY;
+        float l_sum0 = 0.0f, l_sum1 = 0.0f;
+
+        if (n > 0) {
+            const uint32_t slot = (uint32_t) __cvta_generic_to_shared(&S.w[warp].kv[0][0]);
+            const int pg_shift = __ffs(page_size) - 1;
+
+            for (int c0 = 0; c0 < n; c0 += V3_BLOCK) {
+                const int c_abs = c0 + (lane >> 1);
+                const int cell = c_abs < n ? __ldg(id_row + c_abs) : -1;
+                const int phys = cell >= 0 ? __ldg(p.page_table + (cell >> pg_shift)) : -1;
+                const uint32_t valid_mask = __ballot_sync(0xffffffffu, phys >= 0);
+
+                // 1. Q.K over all 4 64-dim slices
+                float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int sl = 0; sl < V3_SLICES; ++sl) {
+                    kvarn_v3_decode_slice<false>(p.kvarn, slot, cell, phys, kvh, n_kv_heads, page_size, lane, sl);
+                    __syncwarp();
+                    const int matrix = lane >> 3;
+                    const int matrix_row = lane & 7;
+                    const uint32_t k_row_off = (uint32_t) (((matrix & 1) * 8 + matrix_row) * (V3_SLICE * 2));
+#pragma unroll
+                    for (int tl = 0; tl < 4; ++tl) {
+                        uint32_t ka[4];
+                        ldmatrix_x4_kv(ka, slot + k_row_off + (uint32_t) (((2 * tl + (matrix >> 1)) ^ matrix_row) << 4));
+                        const int chunk = sl * 4 + tl;
+                        const uint32_t qb_hi[2] = {qh_reg[2 * chunk], qh_reg[2 * chunk + 1]};
+                        mma16816(sc, ka, qb_hi);
+                    }
+                    __syncwarp();
+                }
+
+                // 2. Online softmax across 16 cells in registers (respects both width and page_table < 0 masking)
+                const bool v0 = ((valid_mask >> (2 * gid)) & 1u) != 0u;
+                const bool v1 = ((valid_mask >> (2 * (gid + 8))) & 1u) != 0u;
+                const float s00 = v0 ? sc[0] * qdown : -INFINITY;
+                const float s01 = v0 ? sc[1] * qdown : -INFINITY;
+                const float s10 = v1 ? sc[2] * qdown : -INFINITY;
+                const float s11 = v1 ? sc[3] * qdown : -INFINITY;
+
+                float mx0 = fmaxf(s00, s10), mx1 = fmaxf(s01, s11);
+#pragma unroll
+                for (int o = 4; o <= 16; o <<= 1) {
+                    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
+                    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+                }
+                const float m_old0 = m_row0, m_old1 = m_row1;
+                m_row0 = fmaxf(m_old0, mx0);
+                m_row1 = fmaxf(m_old1, mx1);
+                const float a0 = m_old0 == -INFINITY ? 0.0f : exp2f(m_old0 - m_row0);
+                const float a1 = m_old1 == -INFINITY ? 0.0f : exp2f(m_old1 - m_row1);
+                const float p00 = s00 == -INFINITY ? 0.0f : exp2f(s00 - m_row0);
+                const float p01 = s01 == -INFINITY ? 0.0f : exp2f(s01 - m_row1);
+                const float p10 = s10 == -INFINITY ? 0.0f : exp2f(s10 - m_row0);
+                const float p11 = s11 == -INFINITY ? 0.0f : exp2f(s11 - m_row1);
+
+                float sum0 = p00 + p10, sum1 = p01 + p11;
+#pragma unroll
+                for (int o = 4; o <= 16; o <<= 1) {
+                    sum0 += __shfl_xor_sync(0xffffffffu, sum0, o);
+                    sum1 += __shfl_xor_sync(0xffffffffu, sum1, o);
+                }
+                l_sum0 = fmaf(l_sum0, a0, sum0);
+                l_sum1 = fmaf(l_sum1, a1, sum1);
+
+                const uint32_t rh0 = kvarn_h2_to_u32(__floats2half2_rn(p00 * 16384.0f, p01 * 16384.0f));
+                const uint32_t rh1 = kvarn_h2_to_u32(__floats2half2_rn(p10 * 16384.0f, p11 * 16384.0f));
+                const int src0 = (tig << 3) | (gid >> 1);
+                const int src1 = src0 | 4;
+                const uint32_t prmt_sel = (gid & 1) ? 0x7632u : 0x5410u;
+                const uint32_t pbh[2] = {
+                    __byte_perm(__shfl_sync(0xffffffffu, rh0, src0), __shfl_sync(0xffffffffu, rh0, src1), prmt_sel),
+                    __byte_perm(__shfl_sync(0xffffffffu, rh1, src0), __shfl_sync(0xffffffffu, rh1, src1), prmt_sel)
+                };
+
+                if (c0 > 0 && __any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {
+#pragma unroll
+                    for (int dt = 0; dt < HD / 16; ++dt) {
+                        acc[dt][0] *= a0; acc[dt][1] *= a1; acc[dt][2] *= a0; acc[dt][3] *= a1;
+                    }
+                }
+
+                // 3. P.V over all 4 64-dim slices
+#pragma unroll
+                for (int sl = 0; sl < V3_SLICES; ++sl) {
+                    kvarn_v3_decode_slice<true>(p.kvarn, slot, cell, phys, kvh, n_kv_heads, page_size, lane, sl);
+                    __syncwarp();
+                    const int matrix = lane >> 3;
+                    const int matrix_row = lane & 7;
+                    const uint32_t v_row_off = (uint32_t) (((matrix >> 1) * 8 + matrix_row) * (V3_SLICE * 2));
+#pragma unroll
+                    for (int tl = 0; tl < 4; ++tl) {
+                        uint32_t va[4];
+                        ldmatrix_x4_trans_kv(va, slot + v_row_off + (uint32_t) (((2 * tl + (matrix & 1)) ^ matrix_row) << 4));
+                        mma16816(acc[sl * 4 + tl], va, pbh);
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+
+        const float inv0 = l_sum0 > 0.0f ? rcp_exact_kv(l_sum0) * (1.0f / 16384.0f) : 0.0f;
+        const float inv1 = l_sum1 > 0.0f ? rcp_exact_kv(l_sum1) * (1.0f / 16384.0f) : 0.0f;
+        const int ep_warp = threadIdx.x >> 5;
+        const int ep_qi = (int) blockIdx.x * V3_WARPS + ep_warp;
+        float (*ep)[68] = S.w[ep_warp].ep;
+        float* const attn_row = attn + (size_t) ep_qi * (size_t) (n_kv_heads * G) * HD + (size_t) blockIdx.y * G * HD;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                const int tile = pass * 4 + dt;
+                const int dl0 = dt * 16 + gid;
+                const int dl1 = dl0 + 8;
+                ep[2 * tig][dl0]     = acc[tile][0] * inv0;
+                ep[2 * tig + 1][dl0] = acc[tile][1] * inv1;
+                ep[2 * tig][dl1]     = acc[tile][2] * inv0;
+                ep[2 * tig + 1][dl1] = acc[tile][3] * inv1;
+            }
+            __syncwarp();
+            const int d_abs = pass * 64 + 2 * lane;
+#pragma unroll 1
+            for (int h = 0; h < G; ++h) {
+                *reinterpret_cast<float2*>(attn_row + (size_t) h * HD + d_abs) =
+                    make_float2(ep[h][2 * lane], ep[h][2 * lane + 1]);
+            }
+            __syncwarp();
+        }
+    }
+#else
+    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads; (void) page_size; (void) scale_log2;
+    (void) attn; (void) cap; (void) n_q_chunk;
+    __trap();
+#endif
+}
+
+bool launch_kvarn_v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                     const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    if constexpr (G != 8) {
+        (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) n_q; (void) st;
+        return false;
+    } else {
+        if (n_q <= 0) return false;
+        if ((s.page_size & (s.page_size - 1)) != 0) {
+            static std::atomic<bool> warned_pg{false};
+            if (!warned_pg.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata qsa prompt_attn: kvarn_v3 declined (page_size=%lld not power-of-2); using mode6\n",
+                             (long long) s.page_size);
+            return false;
+        }
+        static std::atomic<int> ready[64]{};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+        int st_dev = ready[dev].load(std::memory_order_relaxed);
+        if (st_dev == 0) {
+            cudaFuncAttributes fa{};
+            const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_kvarn_v3_kernel) == cudaSuccess &&
+                            fa.binaryVersion >= 75;
+            if (ok) {
+                cudaFuncSetAttribute(prompt_attn_kvarn_v3_kernel,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+            } else {
+                std::fprintf(stderr,
+                             "strata qsa prompt_attn: kvarn_v3 unavailable on device %d (binaryVersion=%d); using mode6\n",
+                             dev, fa.binaryVersion);
+            }
+            cudaGetLastError();
+            st_dev = ok ? 1 : -1;
+            ready[dev].store(st_dev, std::memory_order_relaxed);
+        }
+        if (st_dev < 0) return false;
+        const int bytes = (int) sizeof(SmemKvarnV3);
+        const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+        constexpr int64_t MAX_Q = 65535LL * V3_WARPS;
+        for (int64_t q0 = 0; q0 < n_q; q0 += MAX_Q) {
+            const int64_t nb = n_q - q0 < MAX_Q ? n_q - q0 : MAX_Q;
+            const unsigned gx = (unsigned) ((nb + V3_WARPS - 1) / V3_WARPS);
+            prompt_attn_kvarn_v3_kernel<<<dim3(gx, (unsigned) s.n_head_kv), V3_THREADS, bytes, st>>>(
+                q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, (int) nb);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_prompt_attn_batch (kvarn v3): %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+}
+
 // ---- i8v3-p2t (INT8 KV, G == 8, sm_80+, STRATA_PROMPT_ATTN_P2=3): 4-warp parallel cp.async.ca + transposed M=16xN=8 IMMA + fused gate ----
 // Combines 4-warp parallel K/V slice staging (2 global waits per 32 cells, 22.3 KiB SMEM -> 4 blocks/SM) with:
 //   - Transposed Q.K (M=16 K cells x N=8 G heads, ldmatrix.m8n8.x4 on K): 3-pass split3(Q) s8x u8 imma16832_su (24-bit Q dynamic range)
@@ -3681,6 +4252,10 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
             cudaSuccess) {
             cudaGetLastError();
             return false;
+        }
+        if constexpr (KV_MODE == 6) {
+            cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
         }
         attr[dev] = true;
     }
@@ -5963,6 +6538,21 @@ bool launch_wmma_halo_kv(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 
 int g_pa_imma = -1;   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
+int g_pa_kvarn_v3 = -1;
+std::atomic<const char*> g_last_kvarn_kernel{"none"};
+
+__global__ void kvarn_decode_slice_test_kernel(const uint8_t* __restrict__ codes_row, const uint16_t* __restrict__ gm,
+                                               float k_oth, float v_sc, float v_zp, bool is_v, int bits,
+                                               uint16_t* __restrict__ out_f16) {
+    const int seg = (int) threadIdx.x;   // 0..3 -> 32 elements each = 128 elements total
+    if (seg >= 4) return;
+    const int d_in0 = seg * 32;
+    auto store = [&](int k, uint4 v) {
+        *reinterpret_cast<uint4*>(out_f16 + d_in0 + k * 8) = v;
+    };
+    if (is_v) kvarn_decode32_dispatch_store<true>(bits, codes_row, gm, k_oth, v_sc, v_zp, d_in0, store);
+    else      kvarn_decode32_dispatch_store<false>(bits, codes_row, gm, k_oth, v_sc, v_zp, d_in0, store);
+}
 }  // namespace
 
 // STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): the decode attention through the
@@ -6136,6 +6726,19 @@ bool qsa_decode_attn_split_gated_q8(const float* q, const QsaAttnPools& pools, c
     return qsa_decode_attn_split_impl(q, pools, ids, steps, cap, s, scratch, scratch_floats, nullptr, q_full, xq_out, n_q, stream);
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma = on < 0 ? -1 : (on ? 1 : 0); }
+void qsa_prompt_attn_set_kvarn_v3(int on) { g_pa_kvarn_v3 = on < 0 ? -1 : (on ? 1 : 0); }
+const char* qsa_prompt_attn_last_kvarn_kernel() { return g_last_kvarn_kernel.load(std::memory_order_relaxed); }
+void qsa_prompt_attn_kvarn_decode_slice_test(const uint8_t* codes_row, const uint16_t* gm,
+                                             float k_oth, float v_sc, float v_zp,
+                                             bool is_v, int bits, uint16_t* out_f16, void* stream) {
+    kvarn_decode_slice_test_kernel<<<1, 4, 0, (cudaStream_t) stream>>>(
+        codes_row, gm, k_oth, v_sc, v_zp, is_v, bits, out_f16);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_kvarn_decode_slice_test: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 bool qsa_prompt_attn_matrix_cores_requested() {
 #if defined(__HIPCC__)
     int dev = 0;
@@ -6268,6 +6871,46 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.kvarn != nullptr) {   // KVarN (--kv kvarn5 / kvarn65 / kvarn56): v3 (G==8, sm_75+) or slim mode 6 (2 blk/SM on sm_75)
+        static const bool kvarn_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_KVARN");
+            return v != nullptr && v[0] == '0';
+        }();
+        static const bool kvarn_v3_env_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_KVARN_V3");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (kvarn_off || volta) {
+            g_last_kvarn_kernel.store("none", std::memory_order_relaxed);
+            return false;
+        }
+        const bool try_v3 = g_pa_kvarn_v3 >= 0 ? (g_pa_kvarn_v3 != 0) : !kvarn_v3_env_off;
+        bool launched = false;
+#if !defined(__HIPCC__)
+        if constexpr (G == 8) {
+            if (try_v3 && launch_kvarn_v3(q, pools, ids, steps, cap, s, attn, n_q, st)) {
+                g_last_kvarn_kernel.store("kvarn_v3", std::memory_order_relaxed);
+                launched = true;
+            }
+        }
+#endif
+        if (!launched) {
+            launched = launch<6>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            g_last_kvarn_kernel.store(launched ? "mode6" : "none", std::memory_order_relaxed);
+        }
+        static std::atomic<bool> logged_kvarn{false};
+        if (launched && !logged_kvarn.exchange(true, std::memory_order_relaxed)) {
+            const char* kname = g_last_kvarn_kernel.load(std::memory_order_relaxed);
+#if !defined(__HIPCC__)
+            const size_t smem_b = std::strcmp(kname, "kvarn_v3") == 0 ? sizeof(SmemKvarnV3) : sizeof(Smem<6>);
+#else
+            const size_t smem_b = sizeof(Smem<6>);
+#endif
+            std::fprintf(stderr, "strata qsa prompt_attn: kvarn using %s (G=%d, smem=%zu B)\n",
+                         kname, G, smem_b);
+        }
+        return launched;
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");

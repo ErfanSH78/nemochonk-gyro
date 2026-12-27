@@ -157,19 +157,20 @@ void print_usage() {
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
-        "  --reasoning EFFORT     low | high | max | none (default: low)\n"
-        "  --think-budget N       Thinking token budget per block (default: 0 = off)\n"
+        "  --reasoning EFFORT     low | high | max | none (default: max)\n"
+        "  --think-budget N       Thinking token budget per block (default: 8192, 0 = off)\n"
         "                         (--think-*: --port only; a request can set\n"
         "                         reasoning_budget_tokens, 0 = off)\n"
-        "  --think-nudge R        Force reminder message when R budget tokens remain (default: 400; off if 0 or >= N)\n"
+        "  --think-nudge R        Force reminder message when R budget tokens remain (default: 256; off if 0 or >= N)\n"
         "  --think-nudge-msg TEXT Override thinking reminder message text\n"
         "  --think-end-msg TEXT   Override thinking end message text forced before [/THINK]\n"
-        "  --think-revisit N:MSG  Take-back reminder stage after N thinking tokens (repeatable)\n"
+        "  --think-revisit N:MSG  Take-back reminder stage after N thinking tokens (repeatable;\n"
+        "                         default: one at 5000; 0 = none)\n"
         "  --think-revisit-count K Take-back phrases before a stage fires (default: 5)\n"
         "  --think-revisit-phrases A|B|C Replace built-in take-back phrase list\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
-        "  --gen N                Max tokens to generate (default: 128)\n"
+        "  --gen N                Max tokens to generate (default: 128; with --port: up to --ctx)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
@@ -181,6 +182,11 @@ void print_usage() {
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --parallel N           Max parallel chat slots 1..8 (alias --slots, default: 1; concurrent\n"
         "                         batching requires --port; --serve runs one request at a time)\n"
+        "  --prompt-cache N       (also --checkpoints) Max saved prefix checkpoints per slot (default: 10, min: 4)\n"
+        "  --prompt-cache-every N (also --checkpoint-every) Periodic prefill checkpoint interval (default: 28672, 0 = off, rounded up to 128)\n"
+        "  --conversation-spill-dir DIR  (also --chat-dir) Folder for SSD chat store (empty = no SSD)\n"
+        "  --conversation-cache-mib N  (also --chat-ram-mib) RAM budget in MiB for parked chats (default: 0)\n"
+        "  --conversation-spill-mib N  (also --chat-ssd-mib) SSD budget in MiB for parked chats (default: 65536)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
@@ -204,6 +210,8 @@ void print_usage() {
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
+        "  --draft KIND           Drafting method: mtp or dflash2\n"
+        "  --draft-model FILE     Draft model pack file (required with --draft dflash2)\n"
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
@@ -213,7 +221,7 @@ void print_usage() {
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mtp-draft-vocab FILE Reduced-vocabulary int32 LE token shortlist for MTP draft head\n"
-        "  --mtp-draft-p-min P    Stop MTP drafting when draft softmax prob < P (default: 0 = off)\n"
+        "  --spec-min-p P         (also --mtp-draft-p-min) Stop MTP drafting when draft softmax prob < P (default: 0 = off)\n"
         "  --mtp-draft-n-min N    Minimum MTP draft tokens kept before p-min cutoff applies (default: 0)\n"
         "  --mtp-draft-temp T     Opt-in MTP draft sampling temperature for --temp > 0 (default: 0 = argmax)\n"
         "  --mtp-draft-top-k K    Opt-in MTP draft sampling top-k for --temp > 0 (default: 0 = off)\n"
@@ -792,7 +800,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                if ((pl.mtp_loaded || opts.lookup_min_match > 0 || eng.dflash2_active()) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
                     bool step_ok = false;
                     if (slot == 0) {
@@ -887,9 +895,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
-    std::string reasoning_effort = "low";
+    std::string reasoning_effort = "max";
+    bool think_revisit_set = false;
     std::string pp_csv = "512,2048";
     int gen_n = 128;
+    bool gen_set = false;
     int bench_tg = 128;
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
@@ -938,6 +948,9 @@ int main(int argc, char** argv) {
         else if (a == "--think-end-msg") http_cfg.think_end_msg = nx();
         else if (a == "--think-revisit") {
             const std::string v = nx();
+            if (!think_revisit_set) http_cfg.think_revisit_raw.clear();  // the first one replaces the default
+            think_revisit_set = true;
+            if (v == "0") continue;
             const size_t colon = v.find(':');
             int after = 0;
             std::string msg = (colon != std::string::npos) ? NcThinkLimit::trim_trailing_spaces(v.substr(colon + 1)) : "";
@@ -964,7 +977,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
-        else if (a == "--gen") gen_n = std::atoi(nx().c_str());
+        else if (a == "--gen") { gen_n = std::atoi(nx().c_str()); gen_set = true; }
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
@@ -983,6 +996,39 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opts.max_slots = n;
+        }
+        else if (a == "--prompt-cache" || a == "--checkpoints") {
+            int n = 0;
+            if (!parse_i32_safe(nx(), n) || n < 4) {
+                std::fprintf(stderr, "ERROR: %s must be an integer >= 4\n", a.c_str());
+                return 2;
+            }
+            opts.max_checkpoints = n;
+        }
+        else if (a == "--prompt-cache-every" || a == "--checkpoint-every") {
+            int n = 0;
+            if (!parse_i32_safe(nx(), n) || n < 0) {
+                std::fprintf(stderr, "ERROR: %s must be an integer >= 0\n", a.c_str());
+                return 2;
+            }
+            opts.checkpoint_every = n;
+        }
+        else if (a == "--conversation-spill-dir" || a == "--chat-dir") http_cfg.chat_dir = nx();
+        else if (a == "--conversation-cache-mib" || a == "--chat-ram-mib") {
+            uint64_t uv = 0;
+            if (!parse_u64_safe(nx(), uv)) {
+                std::fprintf(stderr, "ERROR: %s must be a non-negative integer\n", a.c_str());
+                return 2;
+            }
+            http_cfg.chat_ram_mib = uv;
+        }
+        else if (a == "--conversation-spill-mib" || a == "--chat-ssd-mib") {
+            uint64_t uv = 0;
+            if (!parse_u64_safe(nx(), uv)) {
+                std::fprintf(stderr, "ERROR: %s must be a non-negative integer\n", a.c_str());
+                return 2;
+            }
+            http_cfg.chat_ssd_mib = uv;
         }
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
@@ -1057,15 +1103,17 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--draft") opts.draft_kind = nx();
+        else if (a == "--draft-model") opts.draft_model_path = nx();
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab_path = nx();
-        else if (a == "--mtp-draft-p-min") {
+        else if (a == "--spec-min-p" || a == "--mtp-draft-p-min") {
             const std::string v = nx();
-            if (!parse_f32_safe(v, opts.mtp_draft_p_min)) { std::fprintf(stderr, "Invalid --mtp-draft-p-min '%s'\n", v.c_str()); return 2; }
+            if (!parse_f32_safe(v, opts.mtp_draft_p_min)) { std::fprintf(stderr, "Invalid %s '%s'\n", a.c_str(), v.c_str()); return 2; }
         }
         else if (a == "--mtp-draft-n-min") {
             const std::string v = nx();
@@ -1286,7 +1334,7 @@ int main(int argc, char** argv) {
         http_cfg.default_min_p = min_p;
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
-        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
+        http_cfg.default_max_tokens = (gen_set && gen_n > 0) ? gen_n : opts.max_ctx;
         http_cfg.use_builtin_sampler = true;
         http_cfg.think_nudge_ids = NcThinkLimit::encode_nudge(tok, http_cfg.think_nudge_msg);
         http_cfg.think_end_ids = NcThinkLimit::encode_end(tok, http_cfg.think_end_msg);
@@ -1353,7 +1401,7 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || opts.lookup_min_match > 0) {
+                    if (opts.load_mtp || opts.lookup_min_match > 0 || eng.dflash2_active()) {
                         std::vector<int> step_toks;
                         if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
@@ -1376,14 +1424,16 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
-                                     : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
+                const char* mode_lbl = eng.dflash2_active() ? "DFlash2"
+                                     : ((opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                                        : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base")));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] %s: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     eng.dflash2_active() ? "DFlash2" : "MTP",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
@@ -1503,7 +1553,7 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+        if ((opts.load_mtp || opts.lookup_min_match > 0 || eng.dflash2_active()) && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
                 ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -1544,7 +1594,8 @@ int main(int argc, char** argv) {
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] %s: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     eng.dflash2_active() ? "DFlash2" : "MTP",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);

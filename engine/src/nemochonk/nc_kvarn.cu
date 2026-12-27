@@ -836,6 +836,90 @@ void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
         st.k_bits, st.v_bits, s, (void*)stream, host);
 }
 
+namespace {
+struct NcKvarnAppendBatchArgs {
+    uint16_t* k_stage[4];
+    uint16_t* v_stage[4];
+    int32_t*  meta[4];
+    int       pos[4];
+    int       row[4];
+};
+
+static std::atomic<uint64_t> s_kvarn_append_batch_launches{0};
+
+// Fused BF16 -> FP32 FWHT-256 -> FP16 stage write for 1..4 non-sealing chats in one launch.
+// Grid: n_bat blocks; Block: 64 threads (warp 0 handles K, warp 1 handles V).
+__global__ void k_kvarn_append_stage_batch(const __nv_bfloat16* __restrict__ k_in,
+                                           const __nv_bfloat16* __restrict__ v_in,
+                                           NcKvarnAppendBatchArgs args) {
+    const int bi   = (int)blockIdx.x;
+    const int is_v = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int pos  = args.pos[bi];
+    const int g    = pos >> 7;
+    const int tok  = pos & 127;
+    const int slot = (g == 0) ? 0 : (1 + ((g - 1) % 3));
+
+    const __nv_bfloat16* src = (is_v ? v_in : k_in) + (int64_t)args.row[bi] * 256;
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+    const float2 p01 = kv_bf162_to_f32x2(raw.x);
+    const float2 p23 = kv_bf162_to_f32x2(raw.y);
+    const float2 p45 = kv_bf162_to_f32x2(raw.z);
+    const float2 p67 = kv_bf162_to_f32x2(raw.w);
+    float v[8] = { p01.x, p01.y, p23.x, p23.y, p45.x, p45.y, p67.x, p67.y };
+
+    d_warp_fwht256_8(v, lane);
+
+    uint4 out_h;
+    out_h.x = strata::kernels::kv_kvarn_f32x2_to_h2_bits(v[0], v[1]);
+    out_h.y = strata::kernels::kv_kvarn_f32x2_to_h2_bits(v[2], v[3]);
+    out_h.z = strata::kernels::kv_kvarn_f32x2_to_h2_bits(v[4], v[5]);
+    out_h.w = strata::kernels::kv_kvarn_f32x2_to_h2_bits(v[6], v[7]);
+
+    uint16_t* dst = (is_v ? args.v_stage[bi] : args.k_stage[bi]) +
+                    ((size_t)slot * 128u + (size_t)tok) * 256u;
+    reinterpret_cast<uint4*>(dst)[lane] = out_h;
+
+    if (is_v == 0 && lane == 0) {
+        args.meta[bi][0] = g;
+        if (g > 0) args.meta[bi][slot] = g;
+    }
+}
+}  // namespace
+
+uint64_t nc_kvarn_append_batch_launches() noexcept {
+    return s_kvarn_append_batch_launches.load(std::memory_order_relaxed);
+}
+
+void nc_kvarn_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                           const NcKvarnState* states,
+                           float* k_rot_scratch, float* v_rot_scratch,
+                           const int* pos_starts, int count, cudaStream_t stream) {
+    if (count <= 0 || count > 4) return;
+    NcKvarnAppendBatchArgs args{};
+    int n_bat = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!states[i].active()) continue;
+        const int pos = pos_starts[i];
+        const size_t dim = (size_t)states[i].head_dim;
+        if ((pos & 127) == 127 || dim != 256u) {
+            nc_kvarn_append(k + (size_t)i * dim, v + (size_t)i * dim,
+                            states[i], k_rot_scratch, v_rot_scratch, pos, 1, stream);
+            continue;
+        }
+        args.k_stage[n_bat] = states[i].k_stage;
+        args.v_stage[n_bat] = states[i].v_stage;
+        args.meta[n_bat]    = states[i].meta;
+        args.pos[n_bat]     = pos;
+        args.row[n_bat]     = i;
+        ++n_bat;
+    }
+    if (n_bat > 0) {
+        s_kvarn_append_batch_launches.fetch_add(1, std::memory_order_relaxed);
+        k_kvarn_append_stage_batch<<<(unsigned)n_bat, 64, 0, stream>>>(k, v, args);
+    }
+}
+
 void nc_kvarn_write_scratch_desc(const NcKvarnState& st,
                                  strata::kernels::KvarnAttnPool* scratch_desc,
                                  uint8_t* scratch_k, uint8_t* scratch_v, uint16_t* scratch_tok_meta,

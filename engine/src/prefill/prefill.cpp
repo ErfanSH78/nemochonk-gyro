@@ -86,6 +86,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #endif
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_kvarn.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -1891,6 +1892,7 @@ struct Prefill::Impl {
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
+    strata::kernels::KvarnAttnPool* kvarn_stage_desc = nullptr;
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
@@ -1966,7 +1968,8 @@ namespace {
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, bool& ok,
+                strata::kernels::KvarnAttnPool** kdesc = nullptr) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
@@ -1974,7 +1977,15 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
+    if (q0.kv_kvarn) {
+        st.k_kvarn = o.take<uint8_t>((size_t) q0.n_pages * strata::kernels::kv_kvarn_block_code_bytes(s, q0.kv_kvarn_k_bits), ok);
+        st.v_kvarn = o.take<uint8_t>((size_t) q0.n_pages * strata::kernels::kv_kvarn_block_code_bytes(s, q0.kv_kvarn_v_bits), ok);
+        st.kvarn_tok_meta = o.take<uint16_t>((size_t) q0.n_pages * (strata::kernels::kv_kvarn_block_tok_meta_bytes(s) / sizeof(uint16_t)), ok);
+        st.kvarn_k_bits = (uint8_t) q0.kv_kvarn_k_bits;
+        st.kvarn_v_bits = (uint8_t) q0.kv_kvarn_v_bits;
+        auto* d = o.take<strata::kernels::KvarnAttnPool>(1, ok);
+        if (kdesc) *kdesc = d;
+    } else if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
         st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
@@ -1995,6 +2006,27 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
     strata::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
+    p.page_table = table;
+    return p;
+}
+strata::kernels::QsaAttnPools pools_of_kvarn(const core::QsaState& st, const strata::kernels::KvHostPools& stage,
+                                             strata::kernels::KvarnAttnPool* desc_dev, const int32_t* table,
+                                             const strata::kernels::QsaShapes& s, void* stream) {
+    strata::kernels::KvarnAttnPool hd{};
+    hd.k_kvarn = stage.k_kvarn;
+    hd.v_kvarn = stage.v_kvarn;
+    hd.kvarn_tok_meta = stage.kvarn_tok_meta;
+    hd.kvarn_grp_meta = st.kvarn_grp_meta;
+    hd.k_kvarn_stage = st.k_kvarn_stage;
+    hd.v_kvarn_stage = st.v_kvarn_stage;
+    hd.kvarn_meta = st.kvarn_meta;
+    hd.k_bits = (uint8_t) st.kv_kvarn_k_bits;
+    hd.v_bits = (uint8_t) st.kv_kvarn_v_bits;
+    hd.n_head_kv = (uint8_t) s.n_head_kv;
+    hd.page_size = (uint8_t) s.page_size;
+    strata::kernels::kv_kvarn_write_desc(desc_dev, hd, stream);
+    strata::kernels::QsaAttnPools p;
+    p.kvarn = desc_dev;
     p.page_table = table;
     return p;
 }
@@ -3367,7 +3399,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, m.stage, ok, &m.kvarn_stage_desc);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -5292,8 +5324,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = "prefill: releasing KV staging pool";
                     return false;
                 }
-                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
-                    core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                if (state.kv_kvarn)
+                    strata::kernels::kv_stage_from_host_kvarn(m.stage, state.host, (p0 & ~127LL) / s.page_size, s, m.kv_copy);
+                else
+                    strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
+                        core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
                 if (cudaPeekAtLastError() != cudaSuccess ||
                     cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
                     err = "prefill: enqueueing KV prefetch";
@@ -6393,9 +6428,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             kv_pending = -1;
-                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                            core::qsa_kv_format(st),
-                                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                        } else if (st.kv_kvarn) {
+                            strata::kernels::kv_stage_from_host_kvarn(m.stage, st.host, (p0 & ~127LL) / s.page_size, s, m.cs);
+                        } else {
+                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                core::qsa_kv_format(st),
+                                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                        }
                         pt.mark(kPfQsa, cs);
                         pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
                     }
@@ -6430,7 +6469,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
-                        if (st.kv_q4)
+                        if (st.kv_kvarn)
+                            strata::kernels::kv_kvarn_append_batch(core::qsa_kvarn_vram(st), st.kvarn_grp_meta,
+                                                                   st.k_kvarn_stage, st.v_kvarn_stage, st.kvarn_meta,
+                                                                   st.page_table, p0, T, m.Kc, m.Vc,
+                                                                   st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, m.cs,
+                                                                   host_w ? strata::kernels::kv_kvarn_ptrs(*host_w) : strata::kernels::KvarnBlockPtrs{},
+                                                                   staged ? strata::kernels::kv_kvarn_ptrs(m.stage) : strata::kernels::KvarnBlockPtrs{});
+                        else if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           host_w, staged ? &m.stage : nullptr);
                         else
@@ -6438,10 +6484,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
                                       st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                       host_w, staged ? &m.stage : nullptr, kv_cat_done ? 2 * kKvW : 0);
-                        if (host_by_dma)
+                        if (host_by_dma && st.kv_kvarn) {
+                            const int64_t g0 = std::max<int64_t>(1, p0 >> 7);
+                            const int64_t g1 = (p0 + T) >> 7;
+                            if (g1 > g0)
+                                strata::kernels::kv_unstage_to_host_kvarn(m.stage, st.host,
+                                                                          (g0 << 7) / s.page_size, (g1 << 7) / s.page_size, s, m.cs);
+                        } else if (host_by_dma) {
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                        }
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (qsa_fuse_nr()) {
@@ -6689,8 +6742,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
+                    const strata::kernels::QsaAttnPools pools =
+                        staged ? (st.kv_kvarn ? pools_of_kvarn(st, m.stage, m.kvarn_stage_desc, m.ident_table, s, m.cs)
+                                              : pools_of(m.stage, m.ident_table))
+                               : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -11522,9 +11577,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool staged = st.kv_mode == 1;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            if (st.kv_kvarn)
+                                strata::kernels::kv_stage_from_host_kvarn(m.stage, st.host, (p0 & ~127LL) / s.page_size, s, cs);
+                            else
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs);
                             pt.mark(kPfQsa, cs);
                         }
 #if defined(STRATA_USE_HIP)
@@ -11552,17 +11610,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
                                 strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
                             }
-                            if (st.kv_q4)
+                            if (st.kv_kvarn)
+                                strata::kernels::kv_kvarn_append_batch(core::qsa_kvarn_vram(st), st.kvarn_grp_meta,
+                                                                       st.k_kvarn_stage, st.v_kvarn_stage, st.kvarn_meta,
+                                                                       st.page_table, p0, T, m.Kc, m.Vc,
+                                                                       st.kv_kvarn_k_bits, st.kv_kvarn_v_bits, s, cs,
+                                                                       host_w ? strata::kernels::kv_kvarn_ptrs(*host_w) : strata::kernels::KvarnBlockPtrs{},
+                                                                       staged ? strata::kernels::kv_kvarn_ptrs(m.stage) : strata::kernels::KvarnBlockPtrs{});
+                            else if (st.kv_q4)
                                 strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
                                                               host_w, staged ? &m.stage : nullptr);
                             else
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
                                           host_w, staged ? &m.stage : nullptr);
-                            if (host_by_dma)
+                            if (host_by_dma && st.kv_kvarn) {
+                                const int64_t g0 = std::max<int64_t>(1, p0 >> 7);
+                                const int64_t g1 = (p0 + T) >> 7;
+                                if (g1 > g0)
+                                    strata::kernels::kv_unstage_to_host_kvarn(m.stage, st.host,
+                                                                              (g0 << 7) / s.page_size, (g1 << 7) / s.page_size, s, cs);
+                            } else if (host_by_dma) {
                                 strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+                            }
                         }
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
@@ -11609,8 +11681,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
-                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                           : core::qsa_attn_pools(st);
+                        const strata::kernels::QsaAttnPools pools =
+                            staged ? (st.kv_kvarn ? pools_of_kvarn(st, m.stage, m.kvarn_stage_desc, m.ident_table, s, cs)
+                                                  : pools_of(m.stage, m.ident_table))
+                                   : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         bool qsa_o_bf16 = false;

@@ -5,16 +5,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -190,6 +194,16 @@ inline NcImageHash nc_sha256(const uint8_t* data, size_t len) noexcept {
     return out;
 }
 
+inline std::string nc_hash_to_hex(const NcImageHash& h) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out[i * 2]     = kHex[(h[i] >> 4) & 0x0Fu];
+        out[i * 2 + 1] = kHex[h[i] & 0x0Fu];
+    }
+    return out;
+}
+
 // Deterministic negative token ID in [-2147483647, -2] from SHA-256(image_bytes) and position inside the image.
 // Never returns -1 ("unknown, never equal"), never returns >= 0 (vocab token), never returns INT32_MIN.
 inline int nc_image_token_id(const NcImageHash& hash, int pos_in_image) noexcept {
@@ -303,6 +317,14 @@ public:
         map_.clear();
         lru_.clear();
         cur_bytes_ = 0;
+    }
+
+    std::shared_ptr<const NcEncodedImage> find(const NcImageHash& hash) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto mit = map_.find(hash);
+        if (mit == map_.end()) return nullptr;
+        lru_.splice(lru_.begin(), lru_, mit->second);
+        return mit->second->img;
     }
 
     // EncodeFn signature: bool(std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err)
@@ -661,12 +683,16 @@ struct NcPrefillSlice {
 };
 
 // Build ordered text and image prefill slices covering [cache_n, prompt_len),
-// splitting at `split_pos` (when cache_n < split_pos < prompt_len) with checkpoint_after=true.
+// splitting at `split_pos` and optional `split_pos2` (each in (cache_n, prompt_len))
+// with checkpoint_after=true.
 inline std::vector<NcPrefillSlice> nc_build_prefill_slices(
     int prompt_len,
     const std::vector<NcImageSpan>& spans,
     int cache_n,
-    int split_pos) {
+    int split_pos,
+    int split_pos2 = 0,
+    int split_pos3 = 0,
+    int split_pos4 = 0) {
     std::vector<NcPrefillSlice> out;
     if (cache_n < 0) cache_n = 0;
     if (cache_n >= prompt_len) return out;
@@ -707,13 +733,314 @@ inline std::vector<NcPrefillSlice> nc_build_prefill_slices(
         }
     };
 
-    if (split_pos > cache_n && split_pos < prompt_len) {
-        emit_range(cache_n, split_pos, true);
-        emit_range(split_pos, prompt_len, false);
-    } else {
-        emit_range(cache_n, prompt_len, false);
+    int splits[4];
+    int n_splits = 0;
+    const int raw_splits[4] = {split_pos, split_pos2, split_pos3, split_pos4};
+    for (int s : raw_splits) {
+        if (s <= cache_n || s >= prompt_len) continue;
+        bool dup = false;
+        for (int j = 0; j < n_splits; ++j) {
+            if (splits[j] == s) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) splits[n_splits++] = s;
     }
+    std::sort(splits, splits + n_splits);
+    int cur = cache_n;
+    for (int i = 0; i < n_splits; ++i) {
+        emit_range(cur, splits[i], true);
+        cur = splits[i];
+    }
+    emit_range(cur, prompt_len, false);
     return out;
+}
+
+
+// Time-share and pass-duration budget for long prefill passes while writing chats are active (Change A).
+struct NcPrefillBudget {
+    static constexpr double kTargetPassMs = 500.0;
+    static constexpr int kMinLongChunk = 64;
+
+    double decode_debt_ms = 0.0;
+    int long_cap_rows = 0;
+
+    bool long_paused(bool has_writers) const noexcept {
+        return has_writers && decode_debt_ms > 0.0;
+    }
+
+    int long_cap(int step_chunk) const noexcept {
+        if (step_chunk <= 0) return 1;
+        if (long_cap_rows > 0) return std::clamp(long_cap_rows, std::min(kMinLongChunk, step_chunk), step_chunk);
+        return std::clamp(step_chunk / 3, std::min(kMinLongChunk, step_chunk), step_chunk);
+    }
+
+    void on_long_read(int rows, double elapsed_ms, int step_chunk, bool has_writers) noexcept {
+        if (rows > 8 && elapsed_ms > 0.0 && step_chunk > 0) {
+            const double ratio = std::clamp(kTargetPassMs / elapsed_ms, 0.5, 1.5);
+            const int est = (int)std::llround((double)rows * ratio);
+            long_cap_rows = std::clamp(est, std::min(kMinLongChunk, step_chunk), step_chunk);
+        }
+        if (has_writers && elapsed_ms > 0.0) {
+            decode_debt_ms += elapsed_ms;
+        }
+    }
+
+    void on_decode(double elapsed_ms) noexcept {
+        if (elapsed_ms <= 0.0) return;
+        decode_debt_ms = std::max(0.0, decode_debt_ms - elapsed_ms);
+    }
+
+    void on_no_writers() noexcept {
+        decode_debt_ms = 0.0;
+    }
+};
+
+// Background single-worker vision encoding queue (Change C):
+// - Chat-needed pictures run strictly ahead of waiting prepared pictures.
+// - Prepared pictures are bounded (`max_prepare_queue`) and newest-wins per non-empty `stream` name.
+// - Deduplicates through `NcImageCache::get_or_encode` single-flight so a chat request joins an in-flight prepare.
+class NcImagePrepareQueue {
+public:
+    static constexpr size_t kDefaultMaxPrepareQueue = 8;
+
+    using EncodeRawFn = std::function<bool(const uint8_t* raw, size_t raw_len,
+                                           std::vector<uint16_t>& out_bf16,
+                                           int& out_tokens, std::string& err,
+                                           bool& out_bad_input)>;
+
+    struct ChatTask {
+        std::mutex mu;
+        std::atomic<bool> cancelled{false};
+        bool done = false;
+        bool ok = false;
+        bool bad_input = false;
+        std::shared_ptr<const NcEncodedImage> img;
+        std::string err;
+    };
+
+    NcImagePrepareQueue(NcImageCache& cache, EncodeRawFn encode_fn,
+                        std::function<void()> on_chat_done = {},
+                        size_t max_prepare_queue = kDefaultMaxPrepareQueue)
+        : cache_(cache),
+          encode_fn_(std::move(encode_fn)),
+          on_chat_done_(std::move(on_chat_done)),
+          max_prepare_queue_(std::max<size_t>(1, max_prepare_queue)) {
+        worker_ = std::thread([this]() { run_loop(); });
+    }
+
+    ~NcImagePrepareQueue() { stop(); }
+
+    NcImagePrepareQueue(const NcImagePrepareQueue&) = delete;
+    NcImagePrepareQueue& operator=(const NcImagePrepareQueue&) = delete;
+
+    void stop() {
+        std::deque<ChatItem> dropped_chat;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopped_) return;
+            stopped_ = true;
+            prep_q_.clear();
+            dropped_chat.swap(chat_q_);
+        }
+        cv_.notify_all();
+        for (auto& item : dropped_chat) {
+            finish_chat_task(item.state, false, false, nullptr, "server shutting down");
+        }
+        if (worker_.joinable()) worker_.join();
+    }
+
+    // Enqueue a background prepared picture. Returns true if already cached or queued;
+    // returns false with `out_full = true` if the prepare queue is full (or `out_full = false` if stopped).
+    bool submit_prepare(const NcImageHash& hash, const std::string& stream,
+                        std::vector<uint8_t> raw_bytes, bool& out_full) {
+        out_full = false;
+        if (cache_.find(hash)) return true;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stopped_) return false;
+        if (running_ && running_hash_ == hash) return true;
+        for (const auto& c : chat_q_) {
+            if (c.hash == hash) return true;
+        }
+        if (!stream.empty()) {
+            for (auto& p : prep_q_) {
+                if (p.stream == stream) {
+                    p.hash = hash;
+                    p.raw_bytes = std::move(raw_bytes);
+                    cv_.notify_one();
+                    return true;
+                }
+            }
+        }
+        for (const auto& p : prep_q_) {
+            if (p.hash == hash) return true;
+        }
+        if (prep_q_.size() >= max_prepare_queue_) {
+            out_full = true;
+            return false;
+        }
+        prep_q_.push_back(PrepItem{hash, stream, std::move(raw_bytes)});
+        cv_.notify_one();
+        return true;
+    }
+
+    // Submit a chat-needed picture at high priority (ahead of all waiting prepared pictures).
+    std::shared_ptr<ChatTask> submit_chat(const NcImageHash& hash, std::vector<uint8_t> raw_bytes) {
+        auto state = std::make_shared<ChatTask>();
+        if (auto cached = cache_.find(hash)) {
+            state->done = true;
+            state->ok = true;
+            state->img = std::move(cached);
+            return state;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopped_) {
+                state->done = true;
+                state->ok = false;
+                state->err = "server shutting down";
+                return state;
+            }
+            // Promote out of prep_q_ if it was waiting there.
+            for (auto it = prep_q_.begin(); it != prep_q_.end(); ) {
+                if (it->hash == hash) it = prep_q_.erase(it);
+                else ++it;
+            }
+            chat_q_.push_back(ChatItem{hash, std::move(raw_bytes), state});
+        }
+        cv_.notify_one();
+        return state;
+    }
+
+    size_t pending_prepare_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return prep_q_.size();
+    }
+
+private:
+    struct PrepItem {
+        NcImageHash hash{};
+        std::string stream;
+        std::vector<uint8_t> raw_bytes;
+    };
+    struct ChatItem {
+        NcImageHash hash{};
+        std::vector<uint8_t> raw_bytes;
+        std::shared_ptr<ChatTask> state;
+    };
+
+    void finish_chat_task(const std::shared_ptr<ChatTask>& st, bool ok, bool bad_in,
+                          std::shared_ptr<const NcEncodedImage> img, const std::string& err) {
+        if (!st) return;
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->ok = ok;
+            st->bad_input = bad_in;
+            st->img = std::move(img);
+            st->err = err;
+            st->done = true;
+        }
+        if (on_chat_done_) on_chat_done_();
+    }
+
+    void run_loop() {
+        for (;;) {
+            bool is_chat = false;
+            ChatItem chat_item;
+            PrepItem prep_item;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stopped_ || !chat_q_.empty() || !prep_q_.empty(); });
+                if (stopped_) break;
+                if (!chat_q_.empty()) {
+                    is_chat = true;
+                    chat_item = std::move(chat_q_.front());
+                    chat_q_.pop_front();
+                    running_ = true;
+                    running_hash_ = chat_item.hash;
+                } else {
+                    prep_item = std::move(prep_q_.front());
+                    prep_q_.pop_front();
+                    running_ = true;
+                    running_hash_ = prep_item.hash;
+                }
+            }
+
+            if (is_chat) {
+                if (chat_item.state && chat_item.state->cancelled.load(std::memory_order_acquire)) {
+                    std::vector<uint8_t>().swap(chat_item.raw_bytes);
+                    finish_chat_task(chat_item.state, false, false, nullptr, "client disconnected");
+                } else {
+                    std::string err;
+                    bool bad_in = false;
+                    auto enc = cache_.get_or_encode(
+                        chat_item.hash,
+                        [&](std::vector<uint16_t>& bf16, int& ntok, std::string& eerr) {
+                            return encode_fn_(chat_item.raw_bytes.data(), chat_item.raw_bytes.size(),
+                                              bf16, ntok, eerr, bad_in);
+                        },
+                        err,
+                        &bad_in);
+                    std::vector<uint8_t>().swap(chat_item.raw_bytes);
+                    const bool enc_ok = (enc != nullptr);
+                    finish_chat_task(chat_item.state, enc_ok, bad_in, std::move(enc), err);
+                }
+            } else {
+                std::string err;
+                bool bad_in = false;
+                (void)cache_.get_or_encode(
+                    prep_item.hash,
+                    [&](std::vector<uint16_t>& bf16, int& ntok, std::string& eerr) {
+                        return encode_fn_(prep_item.raw_bytes.data(), prep_item.raw_bytes.size(),
+                                          bf16, ntok, eerr, bad_in);
+                    },
+                    err,
+                    &bad_in);
+                std::vector<uint8_t>().swap(prep_item.raw_bytes);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                running_ = false;
+            }
+        }
+    }
+
+    NcImageCache& cache_;
+    EncodeRawFn encode_fn_;
+    std::function<void()> on_chat_done_;
+    size_t max_prepare_queue_ = kDefaultMaxPrepareQueue;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+    bool running_ = false;
+    NcImageHash running_hash_{};
+    std::deque<ChatItem> chat_q_;
+    std::deque<PrepItem> prep_q_;
+    std::thread worker_;
+};
+
+// Find the deepest message boundary directly before the last image span (strictly in (cache_n, last_img_start])
+// so replacing the last picture at the same place rolls back to the save point before it (Change D).
+inline int nc_pre_image_split_pos(const int* ids, int prompt_len,
+                                  const std::vector<NcImageSpan>& spans, int cache_n,
+                                  int id_eos, int id_inst_end, int id_tool_results_end = -1,
+                                  int id_sys_end = -1, int id_avail_tools_end = -1) noexcept {
+    if (!ids || spans.empty() || prompt_len < 3) return 0;
+    const int last_start = std::min(spans.back().start_pos, prompt_len - 1);
+    if (last_start <= cache_n) return 0;
+    for (int i = last_start - 1; i > cache_n; --i) {
+        const int tok = ids[i];
+        if (tok == id_eos || tok == id_inst_end ||
+            (id_tool_results_end >= 0 && tok == id_tool_results_end) ||
+            (id_sys_end >= 0 && tok == id_sys_end) ||
+            (id_avail_tools_end >= 0 && tok == id_avail_tools_end)) {
+            return i + 1;
+        }
+    }
+    return 0;
 }
 
 }  // namespace strata::nemochonk

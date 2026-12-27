@@ -72,7 +72,7 @@ void nc_tq_experts_gpu_batched(
 // Preconditions on d_groups[0..n_groups-1]:
 //  - When dynamic_groups == false: every group has count >= 1, and if total_tasks == n_groups every group has count == 1.
 //  - When dynamic_groups == true: trailing groups may have count == 0 (empty pad from GPU-side routing) and n_groups is an upper bound (e.g. T * K).
-//  - If n_tokens <= 4, no group has count > 4.
+//  - If n_tokens <= 4, no group has count > 4; if n_tokens <= 8, no group has count > 8.
 //  - When latent_in == nullptr and had_w1 == true, latent_act_scratch must hold one scale per 128 values, stored four times,
 //    as nc_tq_quant_bf16_to_act_img(..., had_rotate=true, ...) writes it.
 void nc_tq_experts_gpu_grouped(

@@ -131,9 +131,12 @@ private:
         size_t ln2_off = 0;
     };
 
+    struct PersistentCuda;
+
     void unload_locked();
 
     mutable std::mutex gpu_mu_;
+    mutable PersistentCuda* cuda_ctx_ = nullptr;
     std::atomic<bool> loaded_{false};
     bool has_img_break_ = false;
     int cuda_dev_ = 0;
