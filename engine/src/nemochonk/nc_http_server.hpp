@@ -19,6 +19,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <chrono>
 #include <cmath>
@@ -137,7 +138,7 @@ struct NcHttpServerConfig {
     float default_top_p = 0.95f;
     float default_min_p = 0.005f;
     int default_top_k = 0;
-    uint64_t default_seed = 42;
+    std::optional<uint64_t> default_seed;  // --seed; not set: a fresh random seed for every request
     int default_max_tokens = 2048;
     bool use_builtin_sampler = false; // set true only when sample_fn is built-in nc_sample_logits
     int think_budget = 8192;          // --think-budget N: thinking token budget per block (0 = off)
@@ -768,7 +769,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         float top_p = 1.0f;
         float min_p = 0.005f;
         int top_k = 0;
-        uint64_t seed = 42;
+        uint64_t seed = 0;
         std::vector<std::string> stop_seqs;
         std::string cors_hdrs;
 
@@ -2714,7 +2715,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 }
                 decode_slots.push_back(s);
             }
-            const bool allow_df2 = eng.dflash2_active() && !mixed_wrote && decode_slots.size() == 1;
+            const bool allow_df2 = !mixed_wrote && (int)decode_slots.size() <= eng.dflash2_turn_chats();
             for (int s : decode_slots) {
                 auto& job = active[(size_t)s];
                 const bool use_mtp = (pl.mtp_loaded || opts.lookup_min_match > 0 || allow_df2) &&
@@ -3144,7 +3145,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
         if (!tools_disabled) {
             if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
+                tools_json = tools_prompt_json(*jtools);
             }
         }
 
@@ -3163,7 +3164,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         job->top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
         job->min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         job->top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        job->seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        job->seed = request_seed(jreq.get("seed"), scfg.default_seed);
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
@@ -3376,7 +3377,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             if (!already_done) wake_scheduler();
         };
 
-        auto flush_current_tool_call = [&]() -> bool {
+        auto flush_current_tool_call = [&](bool cut) -> bool {
             if (!in_tool_call) return true;
             in_tool_call = false;
             in_tool_args = false;
@@ -3385,7 +3386,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             const size_t idx = tool_calls_acc.size();
             tc.id = "call_nc_" + std::to_string(job->req_id) + "_" + std::to_string(idx);
             tc.name = std::move(cur_call_name);
-            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+            tc.arguments = finish_tool_args(std::move(cur_call_args), cut);
             cur_call_name.clear();
             cur_call_args.clear();
             tool_calls_acc.push_back(tc);
@@ -3490,7 +3491,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                     utf8_pending.clear();
                 }
                 if (!in_tool_call && !flush_stop_pending()) return false;
-                if (!flush_current_tool_call()) { client_alive = false; return false; }
+                if (!flush_current_tool_call(/*cut=*/false)) { client_alive = false; return false; }
                 in_tool_call = true;
                 in_tool_args = false;
                 return gen_cnt < job->max_tokens;
@@ -3698,7 +3699,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 else feed_visible_piece(rep);
                 utf8_pending.clear();
             }
-            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
+            if (in_tool_call && !flush_current_tool_call(std::strcmp(finish_reason, "length") == 0)) client_alive = false;
             if (client_alive && !hit_stop_seq) flush_stop_pending();
         }
         if (job->read_ahead && !failed) {
@@ -4073,7 +4074,7 @@ inline int run_openai_http_server(NcEngine& eng,
         const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
         if (!tools_disabled) {
             if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
+                tools_json = tools_prompt_json(*jtools);
             }
         }
 
@@ -4087,7 +4088,7 @@ inline int run_openai_http_server(NcEngine& eng,
         float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        uint64_t seed = request_seed(jreq.get("seed"), scfg.default_seed);
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
@@ -4171,7 +4172,7 @@ inline int run_openai_http_server(NcEngine& eng,
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
         std::string err;
-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);   // (a picture has its own token ids)
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -4300,7 +4301,7 @@ inline int run_openai_http_server(NcEngine& eng,
         const char* finish_reason = "length";
         bool hit_stop_seq = false;
 
-        auto flush_current_tool_call = [&]() -> bool {
+        auto flush_current_tool_call = [&](bool cut) -> bool {
             if (!in_tool_call) return true;
             in_tool_call = false;
             in_tool_args = false;
@@ -4312,7 +4313,7 @@ inline int run_openai_http_server(NcEngine& eng,
             const size_t idx = tool_calls_acc.size();
             tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
             tc.name = std::move(cur_call_name);
-            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+            tc.arguments = finish_tool_args(std::move(cur_call_args), cut);
             cur_call_name.clear();
             cur_call_args.clear();
             tool_calls_acc.push_back(tc);
@@ -4433,7 +4434,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     utf8_pending.clear();
                 }
                 if (!in_tool_call && !flush_stop_pending()) return false;
-                if (!flush_current_tool_call()) { client_alive = false; return false; }
+                if (!flush_current_tool_call(/*cut=*/false)) { client_alive = false; return false; }
                 in_tool_call = true;
                 in_tool_args = false;
                 return gen_cnt < max_tokens;
@@ -4510,7 +4511,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 else feed_visible_piece(rep);
                 utf8_pending.clear();
             }
-            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
+            if (in_tool_call && !flush_current_tool_call(std::strcmp(finish_reason, "length") == 0)) client_alive = false;
             if (client_alive && !hit_stop_seq) {
                 flush_stop_pending();
             }

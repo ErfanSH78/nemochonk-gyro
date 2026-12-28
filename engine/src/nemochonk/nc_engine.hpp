@@ -9,6 +9,7 @@
 #include "nc_sampling.hpp"
 #include "nc_slot_router.hpp"
 #include "nc_chat_store.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -383,6 +384,39 @@ struct NcMtpBatchSlot {
     NcEmitFilter* filter = nullptr;       // optional: may replace each emitted token
 };
 
+// Parse `--serve` GEN `hold=N:ID` (N > 0, ID >= 0). Invalid values leave outputs untouched and return false.
+inline bool nc_parse_serve_hold(const std::string& v, int& hold_n, int& hold_id) {
+    const size_t colon = v.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= v.size()) return false;
+    auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        long long val = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+            if (val > 2147483647LL) return false;
+        }
+        out = (int)val;
+        return true;
+    };
+    int hn = -1, hid = -1;
+    if (!parse_nonneg(v.substr(0, colon), hn) || !parse_nonneg(v.substr(colon + 1), hid)) return false;
+    if (hn <= 0 || hid < 0) return false;
+    hold_n = hn;
+    hold_id = hid;
+    return true;
+}
+
+// Maximum speculative drafts (for both MTP and suffix lookup) one verify step may propose without overshooting `cap`
+// (`slot_cap(max_new, hold)`). `gen_cnt` tokens have already been emitted, with the last one not yet forwarded; if `k`
+// drafts are accepted, the step commits `1 + k` tokens and emits `k` drafts plus 1 bonus token (`gen_cnt + k + 1` total).
+// Bounding `k <= cap - gen_cnt - 1` guarantees the engine stops at `gen_cnt == cap` with `cur_pos == prompt + cap - 1`.
+inline int nc_serve_max_drafts(int gen_cnt, int64_t cap, int max_drafts_cap = 5) {
+    const int64_t rem = cap - (int64_t)gen_cnt;
+    if (rem <= 1) return 0;
+    return (int)std::min<int64_t>((int64_t)std::max(0, max_drafts_cap), rem - 1);
+}
+
 class NcEngine {
 public:
     NcEngine();
@@ -452,13 +486,14 @@ public:
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
-                         NcEmitFilter* filter = nullptr);
+                         NcEmitFilter* filter = nullptr, int max_drafts = -1);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                         std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter = nullptr);
+                         std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter = nullptr,
+                         int max_drafts = -1);
 
     // ---- Parallel batch-slot API (--parallel / --slots N) ----
     int num_slots() const { return opts_.max_slots; }
@@ -567,6 +602,8 @@ public:
     // ---- Two-card single-chat duo mode (auto on sm_75..79 or STRATA_NC_DUO=0|1) ----
     bool duo_active() const;
     bool dflash2_active() const;
+    // Chats that step_mtp_batch() drafts for in one call without the pipeline: 1 on two cards; on one card all of them, in turn.
+    int dflash2_turn_chats() const;
     void debug_duo_inject_lost_partner_once();
     bool debug_duo_slot_gdp_on_helper(int slot) const;
     bool debug_ckpt_ring_ready() const;  // save points go through the background copy
@@ -611,7 +648,7 @@ public:
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                       std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter);
+                       std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter, int max_drafts = -1);
     bool forward_input_impl(int slot, const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
@@ -675,6 +712,7 @@ private:
         int row_offset = 0;
     };
     static constexpr int kDuoMaxT = 8;
+    static constexpr int kDf2OneCardChats = 2;  // chats that take turns with DFlash2 on one card (each has its own drafter state)
     struct DuoMultiReadout {
         bool want_greedy = false;
         bool want_filter = false;

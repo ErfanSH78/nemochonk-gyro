@@ -9,10 +9,11 @@ This fork of [Strata](https://github.com/Niko1221/Strata) runs agentionai's Gyro
 | Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 390 |
 | Gyro-S | RTX 4090 Laptop 16 GB, Windows, 56% of the experts on the card | 1 | 106 to 115 |
 | Gyro-S | the same laptop, with the DFlash2 drafter | 1 | 112 to 135 |
+| Gyro-S | the same laptop, with the DFlash2 drafter | 2 | 121 to 149 |
 
 With the drafter, JSON is the fastest because it is the easiest to guess. Long prompts read at about 4,060 tokens/s on the two 2080 Tis and 3,870 on the laptop.
 
-The fork is experimental, NVIDIA only, and based on Strata commit 1503ce9f3. It runs Qwen3.8-Flash-Next and Qwen4 35B too, see [Qwen models](#qwen-models). For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
+The fork is experimental, NVIDIA only, and based on Strata 0.2.44 (commit 464a7bde8). It runs Qwen3.8-Flash-Next and Qwen4 35B too, see [Qwen models](#qwen-models). For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
 ## What this fork adds
 
@@ -33,7 +34,7 @@ The fork is experimental, NVIDIA only, and based on Strata commit 1503ce9f3. It 
 | Experts beside the mixer on a second stream | `STRATA_NC_EXPERT_STREAM` | on for RTX 20 |
 | Fewer kernel launches under Windows | `--cuda-graph 1` | off |
 
-`--help` lists the rest. The server speaks the OpenAI API at `/v1/chat/completions`, with streaming and tool calls, and takes pictures if you pass a vision file with `--mmproj`.
+`--help` lists the rest. The server speaks the OpenAI API at `/v1/chat/completions`, with streaming and tool calls, and takes pictures if you pass a vision file with `--mmproj`. Every request gets its own random seed unless it sends a `seed` or you start the server with `--seed N`.
 
 ## Build
 
@@ -58,6 +59,8 @@ Each chat can grow to 400,000 tokens, and all experts stay on the cards. `--reas
 ### One 16 GB card, Windows
 
     build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --chunk 4096 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --temp 1 --top-p 1 --min-p 0.005
+
+For two chats, change three settings: `--parallel 2 --kv kvarn5 --kv-idx kvarn5`. Together they write 102 to 111 tokens/s, and the [DFlash2 drafter](#dflash2) raises that to between 121 and 149. Two chats of 229,376 tokens each (`--ctx 229376`) fit too, even with the 8-bit vision file loaded: 48% of the experts stay on the card then, and with the drafter I got 125 tokens/s for code and 115 for prose.
 
 Close programs that use the graphics card, chat for a few minutes, then restart the server once. **The speed in the table needs that restart:** the engine counts which experts your chats use, saves the counts next to the model in a `.eprof` file, and loads the busiest ones first at the next start. (`--expert-profile off` disables this.)
 
@@ -134,7 +137,7 @@ A small extra model guesses the next words and the big one checks them. The text
 
     --draft dflash2 --draft-model tlwu-dflash2-q4.pack --mtp-draft-vocab nc_dv_65536.bin
 
-Add this to either command above. One card works with a single chat (`--parallel 1`). The drafter is [tlwu's DFlash2 model](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2). Convert it once:
+Add this to either command above. The drafter is [tlwu's DFlash2 model](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2). Convert it once:
 
     python terminal/tools/nemochonk_dflash2_pack.py model.safetensors config.json mask_row.f32 tlwu-dflash2-q4.pack
 
@@ -161,7 +164,16 @@ And on the RTX 4090 Laptop with Gyro-S and `--kv-idx kvarn5`, one chat, two star
 | Tool calls | 106 | 112 |
 | Prose | 115 | 115 |
 
-The gain is smaller there because the drafter takes 474 MB of the card, which pushes 560 experts out to normal RAM, and every guess can need experts that aren't on the card.
+Two chats on the laptop, both together, with `--kv kvarn5 --kv-idx kvarn5`:
+
+| | No drafting | DFlash2 |
+|---|---:|---:|
+| Code | 105 | 123 |
+| JSON | 109 | 149 |
+| Tool calls | 102 | 129 |
+| Prose | 111 | 121 |
+
+The gain with one chat is smaller there because the drafter takes 474 MB of the card, which pushes 560 experts out to normal RAM, and every guess can need experts that aren't on the card.
 
 One chat gets up to 7 guesses per step, several chats up to 3 each. The engine measures its own step times and stops guessing where plain writing is faster; with 8 chats it never guesses. The 4-bit pack was as fast as the 8-bit one or faster everywhere.
 

@@ -8454,6 +8454,168 @@ inline bool test_single_card_dflash2_stub(const std::string& model_dir) {
     return true;
 }
 
+// Two chats taking turns with DFlash2 on one card: each must write what it writes alone, and no chat may lose the draft made during the other's round.
+inline bool test_single_card_dflash2_two_chats(const std::string& model_dir) {
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt < 1) {
+        std::printf("[nc_batch_test] SKIP single_card_dflash2_two_chats: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] single-card DFlash2, two chats in turn (greedy & sampled, graph 0/1, one chat restarted, joint step)...\n");
+    std::fflush(stdout);
+
+    const std::vector<int> prompt[2] = {{3, 11, 27, 45}, {7, 19, 5, 33, 21, 2}};
+    const int acc_seq[2][8] = {{7, 6, 5, 4, 3, 2, 1, 0}, {0, 3, 7, 1, 5, 2, 6, 4}};
+    constexpr int kGen = 60;
+    const NcSamplingParams sp_samp{0.8f, 1.0f, 0.05f, 0};
+
+    for (int cg = 0; cg <= 1; ++cg) {
+        NcEngineOpts o;
+        o.model_dir = model_dir;
+        o.gpu_ids = {0};
+        o.max_slots = 2;
+        o.max_ctx = 128;
+        o.max_chunk = 32;
+        o.vram_reserve_gib = 0.05;
+        o.quiet = true;
+        o.pipeline = false;
+        o.cuda_graph = cg;
+        o.kv_type = NcKvType::KVARN5;
+        o.idx_kv_type = NcIdxKvType::KVARN5;
+        NcEngine ref, eng;
+        std::string err;
+        if (!ref.load(o, err) || !eng.load(o, err)) {
+            std::fprintf(stderr, "FAIL (two_df2 cg=%d): load: %s\n", cg, err.c_str());
+            return false;
+        }
+        const int V = ref.config().vocab_size;
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const NcSamplingParams* sp = mode ? &sp_samp : nullptr;
+            auto fail = [&](const char* what) {
+                std::fprintf(stderr, "FAIL (two_df2 cg=%d %s): %s: %s\n", cg, mode ? "sampled" : "greedy", what, err.c_str());
+                return false;
+            };
+            auto seed = [&](int s) { return 424242ULL + (uint64_t)(cg * 100 + mode * 10 + s); };
+            auto first = [&](NcEngine& e, int s, std::mt19937_64& rng, int& tok) {
+                std::vector<float> lg;
+                int gid = 0;
+                if (!e.forward_tokens_slot(s, prompt[s].data(), (int)prompt[s].size(), sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return false;
+                tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+                return true;
+            };
+            std::vector<int> want[2];
+            for (int s = 0; s < 2; ++s) {
+                ref.reset_slot(s);
+                std::mt19937_64 rng(seed(s));
+                int tok = 0;
+                if (!first(ref, s, rng, tok)) return fail("reference prompt");
+                want[s].push_back(tok);
+                while ((int)want[s].size() < kGen) {
+                    std::vector<float> lg;
+                    int gid = 0;
+                    if (!ref.forward_tokens_slot(s, &tok, 1, sp != nullptr, sp ? &lg : nullptr, sp ? nullptr : &gid, err)) return fail("reference step");
+                    tok = sp ? nc_sample_logits(lg.data(), (int)lg.size(), *sp, rng) : gid;
+                    want[s].push_back(tok);
+                }
+            }
+
+            int stub_round[2] = {0, 0};
+            auto stub = [&](int s, int64_t pos0, int n_new, int /*anchor*/, int max_d, int32_t* drafts, float* probs) {
+                const int acc = acc_seq[s][stub_round[s]++ % 8];
+                const int next = (int)(pos0 + n_new) - (int)prompt[s].size();
+                for (int k = 0; k < max_d; ++k) {
+                    const int i = next + 1 + k;
+                    const int t = i < kGen ? want[s][(size_t)i] : 1;
+                    drafts[k] = k < acc ? t : (t + 1 + k) % V;
+                    probs[k] = 0.99f;
+                }
+            };
+            if (!eng.debug_enable_duo_draft_stub(7, stub, err) || eng.dflash2_turn_chats() != 2) return fail("enable stub");
+
+            std::mt19937_64 rng[2];
+            std::vector<int> got[2];
+            int rounds[2] = {0, 0};
+            auto start = [&](int s) {
+                eng.reset_slot(s);
+                rng[s].seed(seed(s));
+                stub_round[s] = rounds[s] = 0;
+                int tok = 0;
+                if (!first(eng, s, rng[s], tok)) return false;
+                got[s].assign(1, tok);
+                return true;
+            };
+            // Runs one call for the given chats and checks the drafts that each round had.
+            auto turn = [&](const std::vector<int>& who) {
+                std::vector<NcMtpBatchSlot> b(who.size());
+                for (size_t i = 0; i < who.size(); ++i) {
+                    b[i].slot = who[i];
+                    b[i].last_token = got[who[i]].back();
+                    b[i].depth = 7;
+                    b[i].sp = sp;
+                    b[i].rng = sp ? &rng[who[i]] : nullptr;
+                }
+                if (!eng.step_mtp_batch(b, err)) return false;
+                for (size_t i = 0; i < who.size(); ++i) {
+                    const int s = who[i], r = rounds[s]++;
+                    const int drafted = r ? 7 : 0, accepted = r ? acc_seq[s][(r - 1) % 8] : 0;
+                    if (b[i].drafted != drafted || b[i].accepted != accepted) {
+                        err = "chat " + std::to_string(s) + " round " + std::to_string(r) + ": drafted " + std::to_string(b[i].drafted) +
+                              " accepted " + std::to_string(b[i].accepted) + ", want " + std::to_string(drafted) + " and " + std::to_string(accepted);
+                        return false;
+                    }
+                    got[s].insert(got[s].end(), b[i].out_tokens.begin(), b[i].out_tokens.end());
+                }
+                return true;
+            };
+            if (!start(0) || !start(1)) return fail("prompt");
+            for (int r = 0; r < 4; ++r) if (!turn({0, 1})) return fail("turns");
+            if (!turn({1}) || !turn({1}) || !turn({0}) || !turn({1, 0})) return fail("uneven turns");
+            // Chat 0 starts over while chat 1 has a draft in flight.
+            if (!start(0)) return fail("restart");
+            if (!turn({0, 1}) || !turn({0, 1})) return fail("turns after a restart");
+            for (int s = 0; s < 2; ++s) {
+                if (got[s] != std::vector<int>(want[s].begin(), want[s].begin() + (std::ptrdiff_t)got[s].size()) ||
+                    eng.slot_pos(s) != (int)prompt[s].size() + (int)got[s].size() - 1) {
+                    err = "chat " + std::to_string(s) + " wrote other text than alone";
+                    return fail("text");
+                }
+            }
+            // A joint step (another prompt read at the same time) drops both drafts; the text must go on unchanged.
+            std::vector<NcBatchItem> it(2);
+            int last[2], gid[2] = {0, 0};
+            std::vector<float> lg[2];
+            for (int s = 0; s < 2; ++s) {
+                last[s] = got[s].back();
+                it[(size_t)s].slot = s;
+                it[(size_t)s].token_ids = &last[s];
+                it[(size_t)s].count = 1;
+                it[(size_t)s].need_full_logits = sp != nullptr;
+                it[(size_t)s].out_last_logits = sp ? &lg[s] : nullptr;
+                it[(size_t)s].out_greedy_id = sp ? nullptr : &gid[s];
+            }
+            if (!eng.forward_batch(it, err)) return fail("joint step");
+            for (int s = 0; s < 2; ++s) {
+                got[s].push_back(sp ? nc_sample_logits(lg[s].data(), (int)lg[s].size(), *sp, rng[s]) : gid[s]);
+                rounds[s] = stub_round[s] = 0;
+            }
+            for (int r = 0; r < 3; ++r) if (!turn({0, 1})) return fail("turns after a joint step");
+            for (int s = 0; s < 2; ++s) {
+                if (got[s] != std::vector<int>(want[s].begin(), want[s].begin() + (std::ptrdiff_t)got[s].size())) {
+                    err = "chat " + std::to_string(s) + " wrote other text than alone";
+                    return fail("text after a joint step");
+                }
+            }
+        }
+        if (cg == 1 && eng.stats().cuda_graph_replays == 0) {
+            std::fprintf(stderr, "FAIL (two_df2 cg=1): expected cuda_graph_replays > 0\n");
+            return false;
+        }
+    }
+    std::printf("  PASS: single-card DFlash2, two chats in turn\n");
+    return true;
+}
+
 inline bool test_single_card_dflash2_taps(const std::string& model_dir) {
     int dev_cnt = 0;
     if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt < 1) {
@@ -16040,6 +16202,7 @@ inline int run_nc_batch_tests() {
             ok = ok && pipe_test_detail::create_mini_pipeline_moe_model(tmp_gdp_dense.path, false, /*gdp_dense=*/true) &&
                  test_one_chat_dflash2_stub(tmp_gdp_dense.path, 3) &&
                  test_single_card_dflash2_stub(tmp_gdp_dense.path) &&
+                 test_single_card_dflash2_two_chats(tmp_gdp_dense.path) &&
                  test_single_card_dflash2_taps(tmp_gdp_dense.path);
             ok = ok && test_pipeline_kv_features_and_error(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_fallbacks(tmp_dir, tmp_mtp_dir);

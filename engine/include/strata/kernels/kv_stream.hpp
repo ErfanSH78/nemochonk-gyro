@@ -21,6 +21,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_kvarn.hpp"   // KvarnBlockPtrs (round 3 build fix)
 
@@ -104,18 +105,21 @@ void kv_stream_resolve_kvarn(const KvStreamMap& m, const KvHostPools& vram_slots
                              const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
                              const QsaShapes& s, void* stream);
 
-/// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
-/// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
-/// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.
+/// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxBatchGroups distinct streamed slots in
+/// chunks of at most kKvResolveMaxGroups per kernel launch (`grid = chunk_ng` / `grid = (copy_x, chunk_ng)`),
+/// keeping per-kernel argument structs strictly <= 2048 B while scaling smoothly across C8/C16/C32/C64 batches.
+/// Every group in `g` MUST name a distinct KvStreamMap (cross-slot disjointness) and satisfy
+/// `ntok[i] * max_pages_per_q <= map[i].n_slots`.
 inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
+inline constexpr int kKvResolveMaxBatchGroups = kWindowMaxT <= 64 ? kWindowMaxT : 64;
 struct KvResolveGroups {
-    KvStreamMap  map[kKvResolveMaxGroups] = {};
-    QsaAttnPools slots[kKvResolveMaxGroups] = {};
-    KvHostPools  host[kKvResolveMaxGroups] = {};
-    KvHostPools  vram_kvarn[kKvResolveMaxGroups] = {};
-    int fmt[kKvResolveMaxGroups] = {};
-    int first[kKvResolveMaxGroups] = {};
-    int ntok[kKvResolveMaxGroups] = {};
+    KvStreamMap  map[kKvResolveMaxBatchGroups] = {};
+    QsaAttnPools slots[kKvResolveMaxBatchGroups] = {};
+    KvHostPools  host[kKvResolveMaxBatchGroups] = {};
+    KvHostPools  vram_kvarn[kKvResolveMaxBatchGroups] = {};
+    int fmt[kKvResolveMaxBatchGroups] = {};
+    int first[kKvResolveMaxBatchGroups] = {};
+    int ntok[kKvResolveMaxBatchGroups] = {};
     int ng = 0;
 };
 

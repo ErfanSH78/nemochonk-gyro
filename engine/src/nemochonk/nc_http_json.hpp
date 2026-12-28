@@ -4,6 +4,7 @@
 
 #include "nc_tekken.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -27,6 +30,7 @@ struct JVal {
     std::string s;
     std::vector<JVal> arr;
     std::map<std::string, JVal> obj;
+    std::vector<std::string> keys;  // obj keys in the order they were written
 
     const JVal* get(const std::string& k) const {
         if (type != Obj) return nullptr;
@@ -67,11 +71,13 @@ struct JVal {
         os << '"';
     }
 
+    // Same text as json.dumps(x, ensure_ascii=False): key order kept, ", " and ": ".
     void dump_to(std::ostringstream& os) const {
         switch (type) {
             case Null: os << "null"; break;
             case Bool: os << (b ? "true" : "false"); break;
             case Num: {
+                if (!s.empty()) { os << s; break; }  // as the client wrote it
                 double iv = 0.0;
                 if (std::isfinite(n) && std::modf(n, &iv) == 0.0 && std::fabs(n) < 9e15) {
                     os << (long long)iv;
@@ -84,7 +90,7 @@ struct JVal {
             case Arr:
                 os << '[';
                 for (size_t i = 0; i < arr.size(); ++i) {
-                    if (i > 0) os << ',';
+                    if (i > 0) os << ", ";
                     arr[i].dump_to(os);
                 }
                 os << ']';
@@ -92,12 +98,12 @@ struct JVal {
             case Obj:
                 os << '{';
                 bool first = true;
-                for (const auto& kv : obj) {
-                    if (!first) os << ',';
+                for (const auto& k : keys) {
+                    if (!first) os << ", ";
                     first = false;
-                    append_escaped(os, kv.first);
-                    os << ':';
-                    kv.second.dump_to(os);
+                    append_escaped(os, k);
+                    os << ": ";
+                    obj.at(k).dump_to(os);
                 }
                 os << '}';
                 break;
@@ -242,6 +248,7 @@ struct JParser {
                 ++pos;
                 JVal v;
                 if (!parse_value(v, depth + 1)) return false;
+                if (!out.obj.count(k)) out.keys.push_back(k);
                 out.obj[std::move(k)] = std::move(v);
                 skip_ws();
                 if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
@@ -276,12 +283,74 @@ struct JParser {
             if (endp == start) return false;
             out.type = JVal::Num;
             out.n = v;
+            out.s.assign(start, (size_t)(endp - start));
             pos = (size_t)(endp - src.c_str());
             return true;
         }
         return false;
     }
 };
+
+// The seed of one request: its own number, else the server's --seed, else a fresh random one.
+static inline uint64_t request_seed(const JVal* seed, const std::optional<uint64_t>& server_seed) {
+    if (seed && seed->type == JVal::Num) return (uint64_t)std::llround(seed->n);
+    if (server_seed) return *server_seed;
+    static std::atomic<uint64_t> next{[] {
+        std::random_device rd;
+        return ((uint64_t)rd() << 32) | rd();
+    }()};
+    return next.fetch_add(1);
+}
+
+// The arguments of a finished tool call as the model wrote them. NemoChonk sometimes leaves a list open at the end of
+// its object (`{"items": ["a", "b"}`): close it there, when that alone makes the arguments a valid JSON object. A list
+// that ends with a list is ambiguous (`[[1, 2]}`) and stays as written, like everything else that is not valid.
+static inline std::string close_open_lists(std::string args) {
+    auto is_object = [](const std::string& s) {
+        JParser p{s, 0};
+        JVal v;
+        if (!p.parse_value(v) || v.type != JVal::Obj) return false;
+        p.skip_ws();
+        return p.pos == s.size();
+    };
+    if (is_object(args)) return args;
+    std::string fixed, open;
+    bool in_str = false;
+    char last = 0;  // last character that is not whitespace
+    for (size_t i = 0; i < args.size(); ++i) {
+        const char c = args[i];
+        if (in_str) {
+            fixed.push_back(c);
+            if (c == '\\' && i + 1 < args.size()) fixed.push_back(args[++i]);
+            else if (c == '"') in_str = false;
+            last = c;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{' || c == '[') open.push_back(c);
+        else if (c == '}' || c == ']') {
+            if (c == '}' && !open.empty() && open.back() == '[') {
+                if (last == ']') return args;
+                fixed.push_back(']');
+                open.pop_back();
+            }
+            if (open.empty()) return args;
+            open.pop_back();
+        }
+        fixed.push_back(c);
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') last = c;
+    }
+    if (!is_object(fixed)) return args;
+    std::fprintf(stderr, "[nc-http] tool call: closed a list the model left open in the arguments\n");
+    return fixed;
+}
+
+// The arguments of a tool call that is over. `cut`: the reply stopped inside this call (token limit), so the model may
+// not have been done with the list and nothing is repaired.
+static inline std::string finish_tool_args(std::string args, bool cut) {
+    if (args.empty()) return "{}";
+    return cut ? args : close_open_lists(std::move(args));
+}
 
 static inline std::string extract_image_url_from_part(const JVal& part) {
     const auto* iu = part.get("image_url");
@@ -449,6 +518,33 @@ static inline void parse_openai_chat_messages(JVal& jmsgs,
         }
         msgs.push_back(std::move(m));
     }
+}
+
+// Text for [AVAILABLE_TOOLS] exactly as in the model's chat template:
+// [{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}, ...]
+inline std::string tools_prompt_json(const JVal& tools) {
+    std::ostringstream os;
+    os << '[';
+    bool first = true;
+    for (const auto& t : tools.arr) {
+        const JVal* fn = t.get("function");
+        if (!fn || fn->type != JVal::Obj) fn = &t;
+        const JVal* name = fn->get("name");
+        const JVal* desc = fn->get("description");
+        const JVal* params = fn->get("parameters");
+        if (!first) os << ", ";
+        first = false;
+        os << "{\"type\": \"function\", \"function\": {\"name\": ";
+        JVal::append_escaped(os, name ? name->as_str() : "");
+        os << ", \"description\": ";
+        JVal::append_escaped(os, desc ? desc->as_str() : "");
+        os << ", \"parameters\": ";
+        if (params && params->type == JVal::Obj) params->dump_to(os);
+        else os << "{}";
+        os << "}}";
+    }
+    os << ']';
+    return os.str();
 }
 
 }  // namespace http_detail

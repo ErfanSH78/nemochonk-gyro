@@ -24,6 +24,7 @@ public:
 
     // pack: tools/nemochonk_dflash2_pack.py's file. vocab: the tokens it may propose; head_rows: their rows of the target's output matrix
     // (row_bytes each, ggml type head_type); embed(token, out): the token's embedding row as floats. Everything is allocated here.
+    // max_drafts 0: no draft_batch(), every chat drafts alone.
     bool load(const std::string& pack, int device, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes, int head_type,
               std::function<void(int, float*)> embed, std::string& err, int n_slots = 1, int max_drafts = kPipeDrafts);
     int num_slots() const;
@@ -33,12 +34,12 @@ public:
 
     // The rows the next draft() or context() reads: float [kRows][n_taps][hidden] on the drafter's card, written by the engine.
     float* landing(int slot = 0) const;
-    void* stream() const;                         // CUDA stream used by draft_batch() on the drafter's card
+    void* stream(int slot = 0) const;             // the chat's CUDA stream on the drafter's card; draft_batch() uses chat 0's
     void reset(int slot = 0);                     // forget everything (another chat, or a position that does not follow)
     // Rows 0..n-1 of landing(slot) are the taps of committed positions pos0 .. pos0+n-1: take them without drafting. Waits.
     bool context(int n, int64_t pos0, std::string& err, int slot = 0);
     // Split draft() into async launch + wait. The anchor embedding upload runs on the drafter's stream;
-    // nothing may overwrite landing(slot) or start another launch until draft_finish() completes.
+    // nothing may overwrite landing(slot) or start another launch for this slot until draft_finish() completes. Other slots may launch meanwhile.
     bool draft_launch(int n, int64_t pos0, int anchor, std::string& err, int slot = 0);
     // Wait for the pending launch from draft_launch(). drafts/probs may be null to drain and discard.
     bool draft_finish(int32_t* drafts, float* probs, std::string& err, int slot = 0);

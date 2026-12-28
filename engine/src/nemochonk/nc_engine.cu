@@ -421,6 +421,7 @@ struct GpuCtx {
     bool         expert_stream_pending = false;
     int          expert_stream_mode = 0;  // 0: off, 1: all T, 2: T == 1 only
     cublasHandle_t cublas = nullptr;
+    void* d_cublas_ws = nullptr;
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
@@ -930,6 +931,7 @@ struct GpuCtx {
         if (ev_streams_in) { cudaEventDestroy(ev_streams_in); ev_streams_in = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (expert_stream) { cudaStreamDestroy(expert_stream); expert_stream = nullptr; }
+        if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -1568,7 +1570,7 @@ struct NcEngine::Impl {
     }
 
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
-                                  NcStats* stats, std::string& err) {
+                                  NcStats* stats, size_t reserve_bytes, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
         const size_t k_row_b = nc_kv_k_row_bytes(cfg.head_dim, dc.kv_type);
         const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc.kv_type);
@@ -1576,6 +1578,15 @@ struct NcEngine::Impl {
         const int64_t cv = kv_chunks_for_bytes(tokens, v_row_b, gran);
         const int64_t ci = kv_chunks_for_idx(tokens, cfg.dsa_head_dim, dc.idx_kv_type, gran);
         auto take_fn = [&]() -> uint64_t {
+            // During runtime elastic KV growth (stats != nullptr), preserve --vram-reserve-gb headroom
+            // for cuBLAS / CUDA runtime by borrowing from elastic_exp_vmm BEFORE draining free VRAM to zero (#10711).
+            if (stats != nullptr && reserve_bytes > 0) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < reserve_bytes + (size_t)gran) {
+                    uint64_t bh = borrow_expert_chunk(g, *stats);
+                    if (bh != 0) return bh;
+                }
+            }
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
             return stats ? borrow_expert_chunk(g, *stats) : 0;
@@ -1744,7 +1755,7 @@ struct NcEngine::Impl {
         dc.v_cache     = reinterpret_cast<void*>(dc.v_vmm.base());
         dc.idx_k_cache = reinterpret_cast<void*>(dc.idx_vmm.base());
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
-        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
+        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, 0, err)) return false;
         if (!alloc_kvarn_aux(g, dc, cfg, opts, nullptr, err)) return false;
         if (!alloc_idx_kvarn5_aux(g, dc, opts, err)) return false;
         sl.elastic_dsas[(size_t)gi].push_back(&dc);
@@ -1801,13 +1812,14 @@ struct NcEngine::Impl {
         struct ScopedResize { bool& f; explicit ScopedResize(bool& x) : f(x) { f = true; } ~ScopedResize() { f = false; } } resize_guard(elastic_resize_in_progress);
         const int step = std::max(1024, opts.kv_init_tokens);
         const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
+        const size_t reserve_bytes = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
         for (int gi = 0; gi < (int)gpus.size(); ++gi) {
             auto& g = gpus[(size_t)gi];
             if (sl.elastic_dsas[(size_t)gi].empty() || target <= sl.kv_mapped_tokens[(size_t)gi]) continue;
             drain_elastic_gpu(g);
             drain_pending_route_ids(g, stats);
             for (DsaCache* dc : sl.elastic_dsas[(size_t)gi]) {
-                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
+                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, reserve_bytes, err)) return false;
             }
             sl.kv_mapped_tokens[(size_t)gi] = target;
         }
@@ -2722,6 +2734,8 @@ struct NcEngine::Impl {
         float   stub_probs[NcDraftPace::kMaxDrafts] = {};
     };
     Df2PendingLaunch df2_pend;
+    // One card, several chats taking turns: the launches of the chats whose turn it is not, so each draft is made during the others' rounds.
+    std::vector<Df2PendingLaunch> df2_parked;
     std::vector<GdpState> df2_own_hist;  // reused per-round backup of non-MoE GDP history pointers
 #if !defined(STRATA_USE_HIP)
     std::unique_ptr<NcDflash2> df2;
@@ -2734,19 +2748,38 @@ struct NcEngine::Impl {
     std::vector<int> df2_next_pos;
     std::vector<int> df2_n_pend;
     NcDraftPace df2_pace;
+    std::vector<NcDraftPace> df2_slot_pace;  // one card: a chat of code and a chat of prose accept very different numbers of drafts
     std::vector<std::pair<float, int>> df2_merged_cands;
     std::vector<float> df2_val0, df2_val1;
     std::vector<int32_t> df2_id0, df2_id1;
 
     void drain_df2_pending(int only_slot = -1) {
-        if (!df2_pend.active) return;
-        if (only_slot >= 0 && df2_pend.slot != only_slot) return;
-        const int ds_slot = df2_pend.df2_slot;
-        const bool was_stub = df2_pend.is_stub;
-        df2_pend.active = false;
-        df2_pend.slot = -1;
-        df2_pend.pos = -1;
-        df2_pend.is_stub = false;
+        drain_df2_launch(df2_pend, only_slot);
+        for (auto& p : df2_parked) drain_df2_launch(p, only_slot);
+    }
+
+    // Makes `slot`'s launch the current one and keeps the other chat's for its next turn.
+    void take_df2_turn(int slot) {
+        if (df2_parked.size() < slots.size()) df2_parked.resize(slots.size());
+        if (df2_pend.active && df2_pend.slot != slot) {
+            df2_parked[(size_t)df2_pend.slot] = df2_pend;
+            df2_pend = Df2PendingLaunch{};
+        }
+        if (df2_parked[(size_t)slot].active) {
+            df2_pend = df2_parked[(size_t)slot];
+            df2_parked[(size_t)slot] = Df2PendingLaunch{};
+        }
+    }
+
+    void drain_df2_launch(Df2PendingLaunch& p, int only_slot) {
+        if (!p.active) return;
+        if (only_slot >= 0 && p.slot != only_slot) return;
+        const int ds_slot = p.df2_slot;
+        const bool was_stub = p.is_stub;
+        p.active = false;
+        p.slot = -1;
+        p.pos = -1;
+        p.is_stub = false;
 #if !defined(STRATA_USE_HIP)
         if (!was_stub && df2_loaded && df2) {
             // The launched graph took committed rows only and keeps block keys outside the KV ring,
@@ -2760,6 +2793,13 @@ struct NcEngine::Impl {
 #endif
     }
 
+    void init_df2_slot_pace() {
+        NcDraftPace p;
+        p.single_card = true;
+        p.on_new_chat();
+        df2_slot_pace.assign(slots.size(), p);
+    }
+
     void ensure_df2_slot_vecs() {
         if (df2_next_pos.size() < slots.size()) {
             df2_next_pos.resize(slots.size(), -1);
@@ -2768,7 +2808,7 @@ struct NcEngine::Impl {
     }
 
     void reset_df2_slot(int s, bool reset_pace = false) {
-        drain_df2_pending();
+        drain_df2_pending(gpus.size() == 1 ? s : -1);  // two cards: the chats may share one drafter
         ensure_df2_slot_vecs();
         if (s >= 0 && s < (int)df2_next_pos.size()) {
 #if !defined(STRATA_USE_HIP)
@@ -2787,7 +2827,7 @@ struct NcEngine::Impl {
             df2_next_pos[(size_t)s] = -1;
             df2_n_pend[(size_t)s] = 0;
         }
-        if (reset_pace) df2_pace.on_new_chat();
+        if (reset_pace) (s >= 0 && s < (int)df2_slot_pace.size() ? df2_slot_pace[(size_t)s] : df2_pace).on_new_chat();
     }
 
     void reset_df2_state(bool reset_pace) {
@@ -2801,7 +2841,10 @@ struct NcEngine::Impl {
             df2_n_pend[s] = 0;
         }
         df2_shared_slot = -1;
-        if (reset_pace) df2_pace.on_new_chat();
+        if (reset_pace) {
+            df2_pace.on_new_chat();
+            for (auto& p : df2_slot_pace) p.on_new_chat();
+        }
     }
 
     struct CkptRing {
@@ -6702,6 +6745,8 @@ void NcEngine::unload() {
     }
     impl_->d_df2_single_taps = nullptr;
     impl_->df2_single_taps_on = false;
+    impl_->df2_slot_pace.clear();
+    impl_->df2_parked.clear();
     impl_->df2_loaded = false;
     impl_->df2_want = false;
     impl_->df2_est_bytes = 0;
@@ -7218,6 +7263,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         g.gpu_buckets.resize((size_t)cfg_.num_experts);
         g.peer_buckets.resize((size_t)cfg_.num_experts);
         g.cpu_buckets.resize((size_t)cfg_.num_experts);
+#if !defined(STRATA_USE_HIP)
+        // Reserve a fixed 32 MiB cuBLAS workspace up front so runtime elastic KV growth never causes
+        // on-demand cuBLAS workspace cudaMalloc failures for new prefill shapes (#10711).
+        if (cudaMalloc(&g.d_cublas_ws, 32u << 20) == cudaSuccess) {
+            cublasSetWorkspace(g.cublas, g.d_cublas_ws, 32u << 20);
+        } else {
+            cudaGetLastError();
+            g.d_cublas_ws = nullptr;
+        }
+#endif
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
@@ -7266,8 +7321,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (want_dflash2) {
         if (n_gpus != 1 && n_gpus != 2) {
             std::fprintf(stderr, "[nc] dflash2 disabled (requires 1 or 2 GPUs); using plain writing\n");
-        } else if (n_gpus == 1 && opts.max_slots > 1) {
-            std::fprintf(stderr, "[nc] dflash2 disabled (1-GPU mode requires --parallel 1); using plain writing\n");
+        } else if (n_gpus == 1 && opts.max_slots > kDf2OneCardChats) {
+            std::fprintf(stderr, "[nc] dflash2 disabled (1-GPU mode requires --parallel 1 or 2); using plain writing\n");
         } else if (!impl_->is_gguf) {
             std::fprintf(stderr, "[nc] dflash2 disabled (requires GGUF K-quant output.weight); using plain writing\n");
         } else {
@@ -7283,6 +7338,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     const size_t row_b = (size_t)oti->nbytes / (size_t)cfg_.vocab_size;
                     impl_->df2_est_bytes = (size_t)df2_info.file_bytes +
                                            draft_vocab_ids.size() * row_b + (64ULL << 20);
+                    if (n_gpus == 1) impl_->df2_est_bytes += (size_t)(opts.max_slots - 1) * (57ULL << 20);  // each further chat's drafter state
                     impl_->df2_tap_blocks.assign(df2_info.taps.begin(), df2_info.taps.end() - 1);
                     impl_->df2_n_taps = (int)df2_info.taps.size();
                     impl_->df2_want = true;
@@ -9123,7 +9179,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
 #if !defined(STRATA_USE_HIP)
     if (impl_->df2_want) {
-        const bool df2_single_ok = (n_gpus == 1 && opts.max_slots == 1);
+        const bool df2_single_ok = (n_gpus == 1);
         if (impl_->mtp.loaded) {
             std::fprintf(stderr, "[nc] dflash2 disabled (MTP head is loaded); using plain writing\n");
         } else if (!df2_single_ok && !impl_->duo.eligible) {
@@ -9161,8 +9217,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             };
 
             std::string df2_err;
-            const int df2_n_slots = (impl_->pipe.eligible && impl_->df2_pipe_max_drafts > 0) ? opts.max_slots : 1;
-            const int df2_max_d = (impl_->df2_pipe_max_drafts > 0) ? impl_->df2_pipe_max_drafts : NcDflash2::kPipeDrafts;
+            const int df2_n_slots = (df2_single_ok || (impl_->pipe.eligible && impl_->df2_pipe_max_drafts > 0)) ? opts.max_slots : 1;
+            const int df2_max_d = df2_single_ok ? 0 : (impl_->df2_pipe_max_drafts > 0) ? impl_->df2_pipe_max_drafts : NcDflash2::kPipeDrafts;
             auto& g0 = impl_->gpus[0];
             auto df2_inst = std::make_unique<NcDflash2>();
             if (!df2_inst->load(opts.draft_model_path, g0.dev_id, draft_vocab_ids,
@@ -9198,8 +9254,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         std::fprintf(stderr, "[nc] dflash2 disabled (%s); using plain writing\n",
                                      df2_err.empty() ? cudaGetErrorString(ev_rc) : df2_err.c_str());
                     } else {
-                        impl_->df2_pace.single_card = true;
-                        impl_->df2_pace.on_new_chat();
+                        impl_->init_df2_slot_pace();
                     }
                 }
                 if (impl_->pipe.eligible && impl_->df2_pipe_max_drafts > 0 && df2_n_slots >= opts.max_slots) {
@@ -14279,7 +14334,7 @@ bool NcEngine::debug_enable_duo_draft_stub(int max_drafts, PipeDraftStubFn fn, s
         err = "debug_enable_duo_draft_stub: engine not loaded";
         return false;
     }
-    const bool single_mode = (impl_->gpus.size() == 1 && impl_->slots.size() == 1);
+    const bool single_mode = (impl_->gpus.size() == 1 && (int)impl_->slots.size() <= kDf2OneCardChats);
     if (!single_mode && !impl_->duo.eligible) {
         err = "debug_enable_duo_draft_stub: duo mode not active";
         return false;
@@ -14304,31 +14359,32 @@ bool NcEngine::debug_enable_duo_draft_stub(int max_drafts, PipeDraftStubFn fn, s
         g_head.logits_cap = new_cap;
     }
     if (single_mode) {
-        impl_->destroy_slot_graphs(impl_->slots[0]);
         const bool need_hist_alloc = !impl_->df2_want;
         impl_->df2_want = true;
-        auto& sl = impl_->slots[0];
         auto& g0 = impl_->gpus[0];
         const size_t n_rows = (size_t)Impl::DuoState::kMaxT;
-        bool reallocated_hist = false;
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
-        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-            const auto& bw = impl_->blocks[(size_t)b];
-            if (bw.spec.mixer != MixerKind::GDP) continue;
-            auto& gs = sl.gdp_states[(size_t)bw.spec.gdp_idx];
-            if (!gs.q_conv_hist || need_hist_alloc) {
-                if (!(gs.q_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_q_dim() * 3u, err))) return false;
-                if (!(gs.k_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_k_dim() * 3u, err))) return false;
-                if (!(gs.v_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_v_dim() * 3u, err))) return false;
-                if (!(gs.ssm_hist    = g0.dev_alloc<float>(n_rows * (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                reallocated_hist = true;
+        for (auto& sl : impl_->slots) {
+            impl_->destroy_slot_graphs(sl);
+            bool reallocated_hist = false;
+            for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+                const auto& bw = impl_->blocks[(size_t)b];
+                if (bw.spec.mixer != MixerKind::GDP) continue;
+                auto& gs = sl.gdp_states[(size_t)bw.spec.gdp_idx];
+                if (!gs.q_conv_hist || need_hist_alloc) {
+                    if (!(gs.q_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_q_dim() * 3u, err))) return false;
+                    if (!(gs.k_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_k_dim() * 3u, err))) return false;
+                    if (!(gs.v_conv_hist = g0.dev_alloc<__nv_bfloat16>(n_rows * (size_t)cfg_.gdp_v_dim() * 3u, err))) return false;
+                    if (!(gs.ssm_hist    = g0.dev_alloc<float>(n_rows * (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                    reallocated_hist = true;
+                }
             }
-        }
-        if (reallocated_hist && sl.d_rb_desc[0]) {
-            cudaFree(sl.d_rb_desc[0]);
-            sl.d_rb_desc[0] = nullptr;
-            sl.n_rb_desc[0] = 0;
-            sl.rb_max_bytes[0] = 0;
+            if (reallocated_hist && sl.d_rb_desc[0]) {
+                cudaFree(sl.d_rb_desc[0]);
+                sl.d_rb_desc[0] = nullptr;
+                sl.n_rb_desc[0] = 0;
+                sl.rb_max_bytes[0] = 0;
+            }
         }
     } else if (!impl_->df2_want || impl_->duo.readout_rows < Impl::DuoState::kMaxT) {
         impl_->df2_want = true;
@@ -14339,10 +14395,7 @@ bool NcEngine::debug_enable_duo_draft_stub(int max_drafts, PipeDraftStubFn fn, s
     impl_->ensure_df2_slot_vecs();
     impl_->reset_df2_state(true);
     impl_->df2_pace = NcDraftPace{};
-    if (single_mode) {
-        impl_->df2_pace.single_card = true;
-        impl_->df2_pace.on_new_chat();
-    }
+    if (single_mode) impl_->init_df2_slot_pace();
     impl_->h_spec_logits.resize((size_t)cfg_.vocab_size);
     impl_->df2_merged_cands.reserve((size_t)Impl::DuoState::kMaxCand * 2u);
     impl_->df2_val0.reserve(Impl::DuoState::kMaxCand);
@@ -14650,19 +14703,20 @@ bool NcEngine::pipeline_commit_and_draft(const std::vector<NcPipeCommitItem>& co
 }
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
-                               NcEmitFilter* filter) {
-    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, filter);
+                               NcEmitFilter* filter, int max_drafts) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, filter, max_drafts);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                               std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter) {
-    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, filter);
+                               std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter,
+                               int max_drafts) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, filter, max_drafts);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                             std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter) {
+                             std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter, int max_drafts) {
     if (impl_ && (impl_->df2_loaded || (bool)impl_->df2_duo_stub) && !impl_->slots.empty()) {
         NcMtpBatchSlot item;
         item.slot = 0;
@@ -14679,9 +14733,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     auto& sl = impl_->slots[0];
     out_tokens.clear();
     if (filter) filter->replaced = false;
-    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - sl.cur_pos - 1))); // history holds up to 1 + 5 = 6 positions
-    const bool have_lookup = (sl.suffix_drafter && opts_.lookup_min_match > 0 &&
-                              nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
+    const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
+    const int hard_cap = std::min(draft_cap, std::max(0, opts_.max_ctx - sl.cur_pos - 1)); // history holds up to 1 + 5 = 6 positions
+    depth = std::min(depth, hard_cap);
+    const int lookup_cap = std::min(hard_cap, nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk));
+    const bool have_lookup = (sl.suffix_drafter && opts_.lookup_min_match > 0 && lookup_cap >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
@@ -14723,7 +14779,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     bool used_lookup = false;
     if (have_lookup) {
         Impl::sync_suffix_and_append(sl, sl.active_tokens, last_token);
-        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
+        const int max_l = std::clamp(lookup_cap, 1, 5);
         int32_t lbuf[5] = {};
         const int ln = sl.suffix_drafter->propose(max_l, lbuf);
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
@@ -15078,6 +15134,11 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
     if (impl_ && (impl_->df2_loaded || (bool)impl_->df2_duo_stub) && batch.size() == 1 &&
         batch[0].slot >= 0 && batch[0].slot < (int)impl_->slots.size()) {
         return step_dflash2(batch[0], err);
+    }
+    if (batch.size() > 1 && (int)batch.size() <= dflash2_turn_chats()) {
+        // One card: every chat runs its own round in turn. A joint step cannot replay the captured graphs, and it checks no drafts.
+        for (auto& item : batch) if (!step_dflash2(item, err)) return false;
+        return true;
     }
     if (batch.size() == 1 && opts_.max_slots == 1 && batch[0].slot == 0) {
         const uint64_t prev_drafted = stats_.mtp_drafted + stats_.lookup_drafted;
@@ -15676,7 +15737,11 @@ bool NcEngine::duo_active() const {
 
 bool NcEngine::dflash2_active() const {
     return impl_ && (impl_->df2_loaded || (bool)impl_->df2_duo_stub) &&
-           (impl_->duo.eligible || (impl_->gpus.size() == 1 && impl_->slots.size() == 1));
+           (impl_->duo.eligible || impl_->gpus.size() == 1);
+}
+
+int NcEngine::dflash2_turn_chats() const {
+    return !dflash2_active() ? 0 : (impl_->gpus.size() == 1) ? (int)impl_->slots.size() : 1;
 }
 
 void NcEngine::debug_duo_inject_lost_partner_once() {
@@ -18229,11 +18294,12 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
 
     Impl::ScopedPendingRouteGuard route_guard(impl_.get());
     const int slot = item.slot;
-    if (slot != 0 || impl_->slots.empty() || impl_->gpus.size() != 1) {
-        err = "step_dflash2_single: requires 1 GPU and slot 0";
+    if (slot < 0 || slot >= (int)impl_->df2_slot_pace.size() || impl_->gpus.size() != 1) {
+        err = "step_dflash2_single: requires 1 GPU and a slot with a drafter";
         return false;
     }
-    auto& sl = impl_->slots[0];
+    auto& sl = impl_->slots[(size_t)slot];
+    auto& pace = impl_->df2_slot_pace[(size_t)slot];
     auto& g0 = impl_->gpus[0];
     const int H = cfg_.dim;
     const int V = cfg_.vocab_size;
@@ -18248,7 +18314,7 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
 
     impl_->ensure_df2_slot_vecs();
     const bool use_stub = !impl_->df2_loaded && (bool)impl_->df2_duo_stub;
-    const int df2_slot = 0;
+    const int df2_slot = slot;
     const int hard_max_d = std::min({NcDflash2::kDrafts, impl_->gdp_hist_rows() - 1,
                                      NC_KQUANT_GEMV_MAX_M - 1, g0.logits_cap - 1});
     const int max_d_cap = use_stub ? std::min(impl_->df2_duo_max_drafts, hard_max_d) : hard_max_d;
@@ -18264,6 +18330,7 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
     int n_drafts = 0;
     double draft_ms = 0.0;
 
+    impl_->take_df2_turn(slot);
     if (impl_->df2_pend.active) {
         const bool match = (impl_->df2_pend.slot == slot &&
                             impl_->df2_pend.df2_slot == df2_slot &&
@@ -18271,7 +18338,7 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
                             impl_->df2_pend.anchor == item.last_token &&
                             impl_->df2_pend.is_stub == use_stub &&
                             max_drafts > 0 &&
-                            impl_->df2_pace.should_draft());
+                            pace.should_draft());
         if (match) {
             const auto t_d0 = std::chrono::steady_clock::now();
             impl_->df2_pend.active = false;
@@ -18288,27 +18355,27 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
             }
             draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
             called_drafter = true;
-            n_drafts = use_stub ? max_drafts : impl_->df2_pace.choose_n(raw_probs, max_drafts);
+            n_drafts = use_stub ? max_drafts : pace.choose_n(raw_probs, max_drafts);
         } else {
-            impl_->drain_df2_pending();
+            impl_->drain_df2_pending(slot);
         }
     }
 
-    if (impl_->df2_next_pos[0] != pos_start) {
+    if (impl_->df2_next_pos[(size_t)slot] != pos_start) {
         impl_->reset_df2_slot(slot, true);
-        impl_->df2_next_pos[0] = pos_start;
+        impl_->df2_next_pos[(size_t)slot] = pos_start;
     }
     impl_->df2_shared_slot = slot;
 
-    int row_offset = impl_->df2_n_pend[0];
-    if (!called_drafter && max_drafts > 0 && impl_->df2_n_pend[0] >= 1 && impl_->df2_pace.should_draft()) {
-        const int64_t pos0 = (int64_t)(pos_start - impl_->df2_n_pend[0]);
+    int row_offset = impl_->df2_n_pend[(size_t)slot];
+    if (!called_drafter && max_drafts > 0 && impl_->df2_n_pend[(size_t)slot] >= 1 && pace.should_draft()) {
+        const int64_t pos0 = (int64_t)(pos_start - impl_->df2_n_pend[(size_t)slot]);
         const auto t_d0 = std::chrono::steady_clock::now();
         if (use_stub) {
-            impl_->df2_duo_stub(slot, pos0, impl_->df2_n_pend[0], item.last_token,
+            impl_->df2_duo_stub(slot, pos0, impl_->df2_n_pend[(size_t)slot], item.last_token,
                                 max_d_cap, raw_drafts, raw_probs);
         } else {
-            if (!impl_->df2->draft(impl_->df2_n_pend[0], pos0, item.last_token, raw_drafts, raw_probs, err, df2_slot)) {
+            if (!impl_->df2->draft(impl_->df2_n_pend[(size_t)slot], pos0, item.last_token, raw_drafts, raw_probs, err, df2_slot)) {
                 impl_->reset_df2_slot(slot, false);
                 return false;
             }
@@ -18316,21 +18383,21 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
         draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
         called_drafter = true;
         row_offset = 0;
-        impl_->df2_n_pend[0] = 0;
-        n_drafts = use_stub ? max_drafts : impl_->df2_pace.choose_n(raw_probs, max_drafts);
+        impl_->df2_n_pend[(size_t)slot] = 0;
+        n_drafts = use_stub ? max_drafts : pace.choose_n(raw_probs, max_drafts);
     }
 
     const int T = 1 + n_drafts;
     if (row_offset + T > NcDflash2::kRows) {
         if (!use_stub) {
-            const int64_t pos0 = (int64_t)(pos_start - impl_->df2_n_pend[0]);
-            if (!impl_->df2->context(impl_->df2_n_pend[0], pos0, err, df2_slot)) {
+            const int64_t pos0 = (int64_t)(pos_start - impl_->df2_n_pend[(size_t)slot]);
+            if (!impl_->df2->context(impl_->df2_n_pend[(size_t)slot], pos0, err, df2_slot)) {
                 impl_->reset_df2_slot(slot, false);
                 return false;
             }
         }
         row_offset = 0;
-        impl_->df2_n_pend[0] = 0;
+        impl_->df2_n_pend[(size_t)slot] = 0;
     }
 
     int verify_in[Impl::DuoState::kMaxT];
@@ -18354,9 +18421,9 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
         impl_->df2_single_taps_on = want_taps;
         bool ok = false;
         if (is_greedy) {
-            ok = forward_input_impl(0, verify_in, nullptr, 1, false, nullptr, &tid, err);
+            ok = forward_input_impl(slot, verify_in, nullptr, 1, false, nullptr, &tid, err);
         } else {
-            ok = forward_input_impl(0, verify_in, nullptr, 1, true, &logits, nullptr, err,
+            ok = forward_input_impl(slot, verify_in, nullptr, 1, true, &logits, nullptr, err,
                                     0, 0, nullptr, item.sp->temp, item.sp->min_p, &cands);
         }
         impl_->df2_single_taps_on = false;
@@ -18375,7 +18442,7 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
         impl_->record_gdp_hist = true;
         impl_->defer_final_sync = true;
         impl_->df2_single_taps_on = want_taps;
-        const bool ok = forward_input_impl(0, verify_in, nullptr, T, false, nullptr, nullptr, err);
+        const bool ok = forward_input_impl(slot, verify_in, nullptr, T, false, nullptr, nullptr, err);
         impl_->df2_single_taps_on = false;
         impl_->defer_final_sync = false;
         impl_->record_gdp_hist = false;
@@ -18525,13 +18592,13 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
                                       cudaMemcpyDeviceToDevice, g0.stream));
         if (impl_->df2_tap_ev) {
             NC_CUDA_CHECK(cudaEventRecord(impl_->df2_tap_ev, g0.stream));
-            NC_CUDA_CHECK(cudaStreamWaitEvent(static_cast<cudaStream_t>(impl_->df2->stream()), impl_->df2_tap_ev, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(static_cast<cudaStream_t>(impl_->df2->stream(df2_slot)), impl_->df2_tap_ev, 0));
         }
     }
 
     // Launch next round's drafter on df2->stream() BEFORE queuing rollback on g0.stream so they overlap.
     bool launch_ok = true;
-    if (!filter_done && new_pos < opts_.max_ctx && next_max_drafts > 0 && impl_->df2_pace.should_draft()) {
+    if (!filter_done && new_pos < opts_.max_ctx && next_max_drafts > 0 && pace.should_draft()) {
         if (use_stub) {
             std::memset(impl_->df2_pend.stub_drafts, 0, sizeof(impl_->df2_pend.stub_drafts));
             std::memset(impl_->df2_pend.stub_probs, 0, sizeof(impl_->df2_pend.stub_probs));
@@ -18546,18 +18613,20 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
         impl_->df2_pend.pos = new_pos;
         impl_->df2_pend.anchor = next_anchor;
         impl_->df2_pend.is_stub = use_stub;
-        impl_->df2_next_pos[0] = new_pos;
-        impl_->df2_n_pend[0] = 0;
+        impl_->df2_next_pos[(size_t)slot] = new_pos;
+        impl_->df2_n_pend[(size_t)slot] = 0;
     } else {
-        impl_->df2_next_pos[0] = new_pos;
-        impl_->df2_n_pend[0] = n_commit;
+        impl_->df2_next_pos[(size_t)slot] = new_pos;
+        impl_->df2_n_pend[(size_t)slot] = n_commit;
     }
 
     if (accepted < n_drafts) {
         sl.cur_pos = new_pos;
         sl.active_tokens.resize((size_t)new_pos);
-        cur_pos_ = new_pos;
-        active_tokens_.resize((size_t)new_pos);
+        if (slot == 0) {
+            cur_pos_ = new_pos;
+            active_tokens_.resize((size_t)new_pos);
+        }
         if ((int)sl.prefix_kv.kv_tokens.size() > new_pos) {
             sl.prefix_kv.kv_tokens.resize((size_t)new_pos);
         }
@@ -18593,7 +18662,7 @@ bool NcEngine::step_dflash2_single(NcMtpBatchSlot& item, std::string& err) {
 
     const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s0).count();
     if (stats_.cuda_graph_captures == captures_before) {  // a round that captured a graph is far slower: not a time to learn from
-        impl_->df2_pace.observe(called_drafter, n_drafts, accepted, accepted + 1,
+        pace.observe(called_drafter, n_drafts, accepted, accepted + 1,
                                 called_drafter ? raw_probs : nullptr, draft_ms, step_ms,
                                 item.filter && item.filter->replaced);
     }

@@ -59,15 +59,16 @@ struct NcDflash2::Impl {
     std::unique_ptr<Dflash2Batch> batch;
     std::function<void(int, float*)> embed;
     std::vector<int> taps;       // blocks only
-    float* anchor = nullptr;              // pinned host [H]
+    float* anchor = nullptr;              // pinned host [n_slots][H]
     float* batch_host_anchors = nullptr;  // pinned host [n_slots][H]
-    float* stage = nullptr;          // single-slot block embeddings: [kRows][H]
+    float* stage = nullptr;          // block embeddings of the chats that draft alone: [n_slots][kRows][H]
+    int stage_slot = 0;              // whose rows the embedding callback copies (the callback runs while a graph is captured)
     float* stage_batch = nullptr;    // batched block embeddings: [n_slots][block_rows][H]
     float* stage_anchors = nullptr;  // batched anchor embeddings: [n_slots][H]
     int batch_n = 0;
     int batch_block_rows = 1 + kPipeDrafts;
     int batch_call = 0;
-    int pending_slot = -1;       // >= 0 while draft_launch() is in flight (protects anchor/stage/landing)
+    std::vector<uint8_t> pending;    // [n_slots] 1 while draft_launch() is in flight (protects the slot's anchor/stage/landing)
     uint8_t* head = nullptr;
     uint64_t extra = 0;
     struct Card {                // back to the caller's card on return
@@ -80,18 +81,19 @@ struct NcDflash2::Impl {
         const int idx = (s >= 0 && s < (int)slots.size()) ? s : 0;
         return slots[(size_t)idx].get();
     }
-    void drain_pending() {
-        if (pending_slot < 0 || device < 0) return;
+    int slot_index(int s) const { return (s >= 0 && s < (int)slots.size()) ? s : 0; }
+    void drain_pending(int s) {
+        if (device < 0 || s < 0 || s >= (int)pending.size() || !pending[(size_t)s]) return;
         Card on(device);
-        Dflash2Drafter* d = slot_ptr(pending_slot);
-        pending_slot = -1;
-        if (d) {
+        pending[(size_t)s] = 0;
+        if (Dflash2Drafter* d = slot_ptr(s)) {
             std::string ignored;
             int32_t t[Dflash2Drafter::kDrafts];
             float p[Dflash2Drafter::kDrafts];
             if (!d->draft_finish(t, p, ignored)) cudaStreamSynchronize(d->stream());
         }
     }
+    void drain_pending() { for (int s = 0; s < (int)pending.size(); ++s) drain_pending(s); }
     ~Impl() {
         drain_pending();
         if (device >= 0) {
@@ -133,13 +135,15 @@ bool NcDflash2::load(const std::string& pack, int device, const std::vector<int3
     const int ns = std::max(1, n_slots);
     I.slots.clear();
     I.slots.reserve((size_t)ns);
+    I.pending.assign((size_t)ns, 0);
+    I.stage_slot = 0;
     I.slots.emplace_back(new Dflash2Drafter);
     Dflash2Drafter* parent = I.slots[0].get();
     if (!parent->load(pack, device, err)) return false;
-    const size_t H = (size_t) info.hidden, head_bytes = vocab.size() * row_bytes, stage_bytes = (size_t) kRows * H * 4;
+    const size_t H = (size_t) info.hidden, head_bytes = vocab.size() * row_bytes, stage_bytes = (size_t) ns * kRows * H * 4;
     I.hidden = H;
-    std::vector<float> rows((size_t) kRows * H);
-    for (int r = 0; r < kRows; ++r) std::memcpy(rows.data() + (size_t) r * H, info.mask_row.data(), H * 4);
+    std::vector<float> rows((size_t) ns * kRows * H);
+    for (int r = 0; r < ns * kRows; ++r) std::memcpy(rows.data() + (size_t) r * H, info.mask_row.data(), H * 4);
     if (cudaMalloc((void**) &I.head, head_bytes) != cudaSuccess || cudaMalloc((void**) &I.stage, stage_bytes) != cudaSuccess ||
         cudaMemcpy(I.head, head_rows, head_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(I.stage, rows.data(), stage_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -147,7 +151,8 @@ bool NcDflash2::load(const std::string& pack, int device, const std::vector<int3
         return false;
     }
     I.extra = head_bytes + stage_bytes;
-    if (ns > 1) {
+    const bool want_batch = ns > 1 && max_drafts != 0;
+    if (want_batch) {
         const size_t sb_bytes = (size_t) ns * (size_t) I.batch_block_rows * H * 4;
         const size_t sa_bytes = (size_t) ns * H * 4;
         std::vector<float> brows((size_t) ns * (size_t) I.batch_block_rows * H);
@@ -169,16 +174,16 @@ bool NcDflash2::load(const std::string& pack, int device, const std::vector<int3
         std::memset(I.batch_host_anchors, 0, sa_bytes);
     }
     if (I.anchor) { cudaFreeHost(I.anchor); I.anchor = nullptr; }
-    if (cudaMallocHost((void**) &I.anchor, H * 4) != cudaSuccess) {
+    if (cudaMallocHost((void**) &I.anchor, (size_t) ns * H * 4) != cudaSuccess) {
         err = "dflash2: pinned anchor buffer alloc failed";
         return false;
     }
-    std::memset(I.anchor, 0, H * 4);
+    std::memset(I.anchor, 0, (size_t) ns * H * 4);
     I.taps.assign(info.taps.begin(), info.taps.end() - 1);
     Impl* ip = &I;
     auto embed_cb = [ip, H](const int32_t*, int n, float* out, cudaStream_t cs) {
         if (ip->batch_n <= 0) {
-            cudaMemcpyAsync(out, ip->stage, (size_t) n * H * 4, cudaMemcpyDeviceToDevice, cs);
+            cudaMemcpyAsync(out, ip->stage + (size_t) ip->stage_slot * kRows * H, (size_t) n * H * 4, cudaMemcpyDeviceToDevice, cs);
             return;
         }
         if (n == ip->batch_n) {
@@ -201,10 +206,11 @@ bool NcDflash2::load(const std::string& pack, int device, const std::vector<int3
         std::unique_ptr<Dflash2Drafter> cl(new Dflash2Drafter);
         if (!cl->clone_alloc(*parent, err) || !cl->clone_bind(*parent, err)) return false;
         cl->set_max_drafts(kDrafts);
+        I.stage_slot = s;
         if (!cl->prepare(cl->landing(), err)) return false;
         I.slots.push_back(std::move(cl));
     }
-    if (ns > 1) {
+    if (want_batch) {
         std::vector<Dflash2Drafter*> raw_slots;
         raw_slots.reserve((size_t) ns);
         for (auto& sp : I.slots) raw_slots.push_back(sp.get());
@@ -229,34 +235,39 @@ float* NcDflash2::landing(int slot) const {
     Dflash2Drafter* d = p_->slot_ptr(slot);
     return d ? d->landing() : nullptr;
 }
-void* NcDflash2::stream() const {
-    return p_->slots.empty() ? nullptr : static_cast<void*>(p_->slots[0]->stream());
+void* NcDflash2::stream(int slot) const {
+    Dflash2Drafter* d = p_->slot_ptr(slot);
+    return d ? static_cast<void*>(d->stream()) : nullptr;
 }
 void NcDflash2::reset(int slot) {
-    p_->drain_pending();
+    p_->drain_pending(p_->slot_index(slot));
     Impl::Card on(p_->device);
     if (Dflash2Drafter* d = p_->slot_ptr(slot)) d->reset();
 }
 
 bool NcDflash2::context(int n, int64_t pos0, std::string& err, int slot) {
-    p_->drain_pending();
+    p_->drain_pending(p_->slot_index(slot));
     Impl::Card on(p_->device);
     Dflash2Drafter* d = p_->slot_ptr(slot);
     if (!d) { err = "dflash2: no slot drafter"; return false; }
+    p_->stage_slot = p_->slot_index(slot);
     return d->context(d->landing(), n, pos0, err);
 }
 
 bool NcDflash2::draft_launch(int n, int64_t pos0, int anchor, std::string& err, int slot) {
     Impl& I = *p_;
-    if (I.pending_slot >= 0) {
-        err = "dflash2: draft_launch called while another launch is pending";
+    Dflash2Drafter* d = I.slot_ptr(slot);
+    if (!d) { err = "dflash2: no slot drafter"; return false; }
+    const int si = I.slot_index(slot);
+    if (I.pending[(size_t) si]) {
+        err = "dflash2: draft_launch called while this chat's launch is pending";
         return false;
     }
     Impl::Card on(I.device);
-    Dflash2Drafter* d = I.slot_ptr(slot);
-    if (!d) { err = "dflash2: no slot drafter"; return false; }
-    I.embed(anchor, I.anchor);
-    if (cudaMemcpyAsync(I.stage, I.anchor, I.hidden * 4, cudaMemcpyHostToDevice, d->stream()) != cudaSuccess) {
+    I.stage_slot = si;
+    float* host = I.anchor + (size_t) si * I.hidden;
+    I.embed(anchor, host);
+    if (cudaMemcpyAsync(I.stage + (size_t) si * kRows * I.hidden, host, I.hidden * 4, cudaMemcpyHostToDevice, d->stream()) != cudaSuccess) {
         err = "dflash2: the last token's embedding";
         return false;
     }
@@ -264,17 +275,16 @@ bool NcDflash2::draft_launch(int n, int64_t pos0, int anchor, std::string& err, 
         cudaStreamSynchronize(d->stream());
         return false;
     }
-    I.pending_slot = (slot >= 0 && slot < (int)I.slots.size()) ? slot : 0;
+    I.pending[(size_t) si] = 1;
     return true;
 }
 
 bool NcDflash2::draft_finish(int32_t* drafts, float* probs, std::string& err, int slot) {
     Impl& I = *p_;
     Impl::Card on(I.device);
-    const int eff_slot = (I.pending_slot >= 0) ? I.pending_slot : slot;
-    Dflash2Drafter* d = I.slot_ptr(eff_slot);
-    I.pending_slot = -1;
+    Dflash2Drafter* d = I.slot_ptr(slot);
     if (!d) { err = "dflash2: no slot drafter"; return false; }
+    I.pending[(size_t) I.slot_index(slot)] = 0;
     int32_t t[Dflash2Drafter::kDrafts];
     float p[Dflash2Drafter::kDrafts];
     if (!d->draft_finish(t, p, err)) {

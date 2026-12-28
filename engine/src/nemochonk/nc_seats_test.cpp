@@ -4023,6 +4023,61 @@ static bool test_46_read_ahead_changed_picture_keeps_seat() {
 
 }  // namespace
 
+// The tool list must read exactly like the model's chat template: "type" first, then name, description, parameters,
+// the client's own key order inside parameters, ", " and ": " as separators, other keys dropped.
+static bool test_47_tools_prompt_text() {
+    const std::string req =
+        "[{\"function\":{\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{\"unit\":{\"type\":\"string\","
+        "\"enum\":[\"C\",\"F\"]},\"city\":{\"type\":\"string\",\"description\":\"Stadt \xC3\xBC\"},\"max\":{\"maximum\":0.1234567891}},"
+        "\"required\":[\"city\"]},\"name\":\"get_weather\"},\"type\":\"function\"},{\"type\":\"function\",\"function\":{\"name\":\"now\"}}]";
+    const std::string want =
+        "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"\", \"parameters\": {\"type\": \"object\", "
+        "\"properties\": {\"unit\": {\"type\": \"string\", \"enum\": [\"C\", \"F\"]}, \"city\": {\"type\": \"string\", "
+        "\"description\": \"Stadt \xC3\xBC\"}, \"max\": {\"maximum\": 0.1234567891}}, \"required\": [\"city\"]}}}, "
+        "{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"\", \"parameters\": {}}}]";
+    http_detail::JVal v;
+    http_detail::JParser parser{req, 0};
+    const std::string got = parser.parse_value(v) ? http_detail::tools_prompt_json(v) : "(parse failed)";
+    if (got != want) { std::fprintf(stderr, "FAIL T47:\n got %s\nwant %s\n", got.c_str(), want.c_str()); return false; }
+    std::printf("[nc_seats_test] Test 47: tool list text equals the chat template... PASS\n");
+    return true;
+}
+
+static bool test_48_tool_args_repair_and_request_seed() {
+    using namespace http_detail;
+    struct { const char* in; const char* out; } cases[] = {
+        {R"({"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"}, {"phase": "Test", "items": ["Run"}]})",
+         R"({"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"]}, {"phase": "Test", "items": ["Run"]}]})"},
+        {R"({"a": ["q\"}", 1 })", R"({"a": ["q\"}", 1 ]})"},
+        // valid already: untouched, spaces included
+        {R"({"a": [[1, 2]], "b": "[" } )", R"({"a": [[1, 2]], "b": "[" } )"},
+        // not this mistake, or ambiguous: untouched
+        {R"({"list": ["a", "b"}, "op": "init"})", R"({"list": ["a", "b"}, "op": "init"})"},
+        {R"({"list": [[1, 2]})", R"({"list": [[1, 2]})"},
+        {R"({"list": ["a", {"b": 1)", R"({"list": ["a", {"b": 1)"},
+        {R"({"op": "init"])", R"({"op": "init"])"},
+        {R"({"list": ["a",})", R"({"list": ["a",})"},
+        {R"(["a"})", R"(["a"})"},
+        {"not json", "not json"},
+    };
+    bool ok = true;
+    for (const auto& c : cases) {
+        const std::string got = close_open_lists(c.in);
+        if (got != c.out) { std::printf("  close_open_lists(%s)\n    got  %s\n    want %s\n", c.in, got.c_str(), c.out); ok = false; }
+    }
+    const std::string open_list = R"({"items": ["x", "y"})";
+    ok = ok && finish_tool_args(open_list, false) == R"({"items": ["x", "y"]})" && finish_tool_args(open_list, true) == open_list &&
+         finish_tool_args("", false) == "{}" && finish_tool_args("", true) == "{}";
+    JVal num, null;
+    num.type = JVal::Num;
+    num.n = 7;
+    ok = ok && request_seed(&num, 5) == 7 && request_seed(&num, std::nullopt) == 7;
+    ok = ok && request_seed(nullptr, 5) == 5 && request_seed(&null, 5) == 5;
+    ok = ok && request_seed(nullptr, std::nullopt) != request_seed(nullptr, std::nullopt);
+    std::printf("[%s] test_48 tool arguments repair and request seed\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = test_1_new_chat_shared_29k_prefix_uses_empty_slot() && ok;
@@ -4070,6 +4125,8 @@ int main() {
     ok = test_44_image_prepare_queue_newest_wins_and_priority() && ok;
     ok = test_45_pre_image_split() && ok;
     ok = test_46_read_ahead_changed_picture_keeps_seat() && ok;
+    ok = test_47_tools_prompt_text() && ok;
+    ok = test_48_tool_args_repair_and_request_seed() && ok;
     if (!ok) {
         std::fprintf(stderr, "[nc_seats_test] FAILED\n");
         return 1;
