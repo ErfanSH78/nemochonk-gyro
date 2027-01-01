@@ -8347,9 +8347,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         int cold_min_t = 9;
         if (impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             const bool prefill_eligible = (Tmax >= 32 && nc_tc_ok(g.sm_version));
+            const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
             if (prefill_eligible && pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 9;
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED ON (STRATA_PCIE_COLD_PREFILL=%d, min_t=%d, CPU=%d thr)\n",
+                             g.dev_id, pcie_cold_mode, cold_min_t, eff_cpu_thr);
+            } else if (prefill_eligible && pcie_cold_mode == 0) {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED OFF (STRATA_PCIE_COLD_PREFILL=0, CPU=%d thr)\n",
+                             g.dev_id, eff_cpu_thr);
             }
 #if defined(STRATA_USE_HIP)
             const bool dec_auto_eligible = false;
@@ -8364,14 +8370,44 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const bool want_prefill_probe = (prefill_eligible && pcie_cold_mode < 0 && opts.peer_device < 0);
             const bool want_dec_probe = (cold_dec_mode < 0 && dec_auto_eligible);
             if (want_prefill_probe || want_dec_probe) {
-                // Pinned H2D PCIe bandwidth probe (nc_probe_h2d_gbps):
-                // - Prefill rule: >=36 GB/s or >=20 GB/s with Tmax>=1024 (min_t=9), or >=22 GB/s with Tmax>=512 and <=12 CPU threads (min_t=512).
-                // - Decode rule (T<=8): >=10 GB/s on CUDA sm_75+ beats CPU miss latency (~0.11 ms copy+GPU vs ~0.71 ms CPU).
-                // The speed that chose the chunk also decides here, so a link near the limit cannot give one without the other.
-                const double gbps = (auto_chunk_gbps > 0.0) ? auto_chunk_gbps : nc_probe_h2d_gbps(g.copy_stream);
-                if (gbps > 0.0) {
-                    const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
-                    if (want_prefill_probe) {
+                // Stabilized pinned H2D PCIe bandwidth probe (#11477): warmup + best of 5 x 32 MiB copies so transient
+                // scheduler/PCIe-power-state jitter does not flip cold-expert GPU prefill/decode ON/OFF between starts.
+                constexpr size_t PROBE_B = 32ULL << 20;
+                constexpr int PROBE_REPS = 5;
+                void *h_pr = nullptr, *d_pr = nullptr;
+                if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
+                    std::memset(h_pr, 0, PROBE_B);
+                    cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+                    cudaEventCreate(&pe0);
+                    cudaEventCreate(&pe1);
+                    // Warmup copy to wake PCIe link from L0s/L1 power saving
+                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                    (void)cudaStreamSynchronize(g.copy_stream);
+                    double best_gbps = 0.0;
+                    for (int rep = 0; rep < PROBE_REPS; ++rep) {
+#if defined(STRATA_USE_HIP)
+                        const auto t0 = std::chrono::steady_clock::now();
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        (void)cudaStreamSynchronize(g.copy_stream);
+                        const double ms_rep = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#else
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        float ms_f = 0.0f;
+                        cudaEventElapsedTime(&ms_f, pe0, pe1);
+                        const double ms_rep = (double)ms_f;
+#endif
+                        if (ms_rep > 1e-3) {
+                            const double cur = (double)PROBE_B / (ms_rep * 1e6);
+                            if (cur > best_gbps) best_gbps = cur;
+                        }
+                    }
+                    const double gbps = best_gbps;
+                    cudaEventDestroy(pe0);
+                    cudaEventDestroy(pe1);
+                    if (want_prefill_probe && gbps > 0.0) {
                         if (gbps >= 36.0) {
                             enable_cold_stage = true;
                             cold_min_t = 9;
@@ -8386,10 +8422,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     if (want_dec_probe && gbps >= 10.0) {
                         enable_cold_dec = true;
                     }
-                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s, decode(T<=8) %s\n",
-                                 g.dev_id, gbps, eff_cpu_thr,
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (best of %dx32 MiB, CPU=%d thr) -> cold-expert GPU prefill %s, decode(T<=8) %s\n",
+                                 g.dev_id, gbps, PROBE_REPS, eff_cpu_thr,
                                  enable_cold_stage ? "ON" : "OFF (CPU AVX2)",
                                  enable_cold_dec ? "ON" : "OFF (CPU)");
+                    if (d_pr) cudaFree(d_pr);
+                    if (h_pr) cudaFreeHost(h_pr);
                 }
             }
         }

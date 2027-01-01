@@ -23,8 +23,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cerrno>
-#include <climits>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
@@ -35,6 +33,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <cstdio>
 #include <filesystem>
@@ -51,7 +50,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <io.h>
 #include <process.h>
 #else
 #include <fcntl.h>
@@ -178,7 +176,8 @@ struct SpillCost {
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
-    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    double threshold_ms(uint64_t bytes) const { return kMargin * round_trip_ms(bytes); }
+    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > threshold_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
@@ -274,12 +273,6 @@ public:
     std::filesystem::path file_for(uint64_t serial) const {
         return dir_ / ("conv-" + std::to_string(serial) + ".session");
     }
-    /// the `seq`-th append segment (1-based) chained onto `base_file` (`conv-<id>.seg<seq>`)
-    static std::filesystem::path seg_for(const std::filesystem::path& base_file, uint32_t seq) {
-        std::filesystem::path p = base_file;
-        p.replace_extension(".seg" + std::to_string(seq));
-        return p;
-    }
 
     /// Removes the folders under `root` that are named like a namespace, are real folders (not links) and whose lock can be
     /// taken - no process holds them.  Returns how many went.  Everything else under `root` is left alone.
@@ -318,37 +311,21 @@ private:
 /// writer drops the oldest).  An entry is listed only once its file is complete.
 class ConversationSpill {
 public:
-    static constexpr size_t kMaxChainSegments = 16;
-    static constexpr uint64_t kMaxChainBytesRatioDenom = 1;   // total segment bytes <= base_bytes / 1 (= base_bytes)
-
     struct Entry {
         uint64_t serial = 0;
         std::filesystem::path file;
-        uint64_t bytes = 0;                              // every file of the entry (base + segments, or stage 0 + later stages)
-        uint64_t stages = 0;                             // a layer split's later stages, each in its own file (stage_file)
+        uint64_t bytes = 0;
         bool cvec = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+#if defined(STRATA_Q4_LITE)
+        uint32_t leaving = 0;                            // the writes in flight that replace it: it goes once one has committed
+#endif
         bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
         ConversationCheckpoint live;                     // ids and images only
-        std::vector<ConversationCheckpoint> checkpoints; // ids and images only
-
-        SessionFileIdentity id{};
-        std::array<int64_t, 18> geometry{};
-        int64_t layer_lo = 0, layer_hi = 0;
-        uint64_t base_bytes = 0;
-        uint64_t base_hash = 0;
-        uint64_t tail_hash = 0;
-        uint64_t last_write_bytes = 0;                   // bytes written by the put() / put_sources() that produced this version
-        std::string full_reason;                         // non-empty when put_with wrote a full file despite a same-conversation prefix on SSD
-        std::vector<uint64_t> stage_bytes;               // layer split only: sizes of stage_file(file, 0..stages-1)
-        std::vector<std::filesystem::path> segments;     // conv-<id>.seg1, .seg2, ... (single-stage chains only)
-        std::vector<uint64_t> segment_bytes;
-        std::vector<uint64_t> segment_hashes;
-        std::vector<SessionCheckpointMeta> checkpoint_meta;   // origin & content_hash for each entry in `checkpoints`
-        std::vector<SessionKvMeta> kv;                   // latest per-layer K/V layout metadata
+        std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
@@ -364,13 +341,13 @@ public:
               const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
-        appending_bases_.clear();
-        reader_pins_.clear();
-        pinned_ = 0;
         peers_.clear();
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+#if defined(STRATA_Q4_LITE)
+        guarded_ = 0;
+#endif
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -414,409 +391,200 @@ public:
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
     }
+#if defined(STRATA_Q4_LITE)
+    bool holds(uint64_t serial) const { std::lock_guard<std::mutex> lk(mu_); return index_locked(serial) != SIZE_MAX; }
+#endif
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
-    /// Writes `image` as an entry (its serial in `*serial_out`).  When single-stage (`stage_images.empty()`) and `image`
-    /// strictly extends a compatible unpinned entry on the SSD tier within chain caps, writes only a delta segment; otherwise
-    /// writes a fresh full session file (and later stage files for a layer split, which falls back to full files).
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
-             const SessionWriteOptions& options = {}) {
-        return put_with(image, nullptr, (uint64_t) image.bytes(), id, error, serial_out, options);
+    /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
+    /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
+    /// lock, under a budget reserved for it.
+#if defined(STRATA_Q4_LITE)
+    /// what matching an image takes
+    struct States {
+        const std::vector<int32_t>& ids;
+        const std::vector<ConversationImageKey>& imgs;
+        const std::vector<ConversationCheckpoint>& checkpoints;
+        bool cvec;
+        uint64_t loop_key;   // (0 without STRATA_WITH_LOOP)
+    };
+    static States states(const SavedConversation& s) {
+#ifdef STRATA_WITH_LOOP
+        return {s.live.ids, s.live.imgs, s.checkpoints, s.cvec, s.loop_key};
+#else
+        return {s.live.ids, s.live.imgs, s.checkpoints, s.cvec, 0};
+#endif
     }
-    /// --conversation-spill-direct: writes `meta` and its K/V `sources` (read from the device as the file is written, no RAM
-    /// image).  When `meta` strictly extends a compatible unpinned SSD entry within chain caps, writes only a delta segment
-    /// reading ONLY `[patch_offset, new_size)` from each source; otherwise writes a full session file.
-    bool put_sources(const SavedConversation& meta, const std::vector<SessionKvSource>& sources, uint64_t estimate,
-                     const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
-                     const SessionWriteOptions& options = {}) {
-        if (!meta.stage_images.empty()) { error = "a layer split's image is not written from its sources"; return false; }
-        if (!meta.kv.empty()) { error = "K/V given both in the image and as sources"; return false; }
-        return put_with(meta, &sources, estimate, id, error, serial_out, options);
+    /// Whether put() would now take an image of `bytes`; evicts nothing.
+    bool can_put(const States& image, uint64_t bytes, std::string& error,
+                 const SessionWriteOptions& write_opts = {}, uint64_t keep = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<char> go;
+        uint64_t beside = 0;
+        return plan_locked(image, bytes + kFileTables, go, error, write_opts, nullptr, keep, &beside);
     }
-    /// --conversation-spill-direct: entry `serial` (and its whole chain) is kept while the outgoing conversation is written
-    /// (no write evicts it, drops it as superseded, or appends onto it in place) until it is streamed back; 0 unpins.
-    void pin(uint64_t serial) { std::lock_guard<std::mutex> lk(mu_); pinned_ = serial; }
-    /// Tests only: when true, meta_write reports failure AFTER the rename has published the new .meta file (simulating
-    /// a post-rename directory fsync error on POSIX).
-    void set_meta_post_rename_fail_for_test(bool on) { std::lock_guard<std::mutex> lk(mu_); meta_post_rename_fail_ = on; }
+    /// tests: answers the tier's own question how much of its disk is free (false: that cannot be read)
+    std::function<bool(uint64_t& available)> tier_disk_probe;
+
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {},
+             SessionError* kind = nullptr, uint64_t keep = 0) {
+        const uint64_t need = (uint64_t) image.bytes() + kFileTables;
+        return put_with(image, need, [&](const std::string& path, size_t& written, std::string& e,
+                                         const SessionWriteOptions& o, SessionStatus* st) {
+            return session_file_write(path, image, id, written, e, o, st);
+        }, id, error, serial_out, write_opts, kind, keep);
+    }
+
+    /// Q4-73 (#8357 / #12412 / #9521): stream an entry directly from VRAM / pinned KV pool (`kv`) without making
+    /// a full host-RAM copy of the K/V (`meta.kv` must be empty). File bytes are identical to `put()`.
+    bool put_sources(const SavedConversation& meta, const std::vector<SessionKvSource>& kv, const SessionFileIdentity& id,
+                     std::string& error, uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {},
+                     SessionError* kind = nullptr, uint64_t keep = 0) {
+        if (kind) *kind = SessionError::none;
+        if (!meta.kv.empty()) { error = "put_sources: the K/V comes from the sources, not from meta"; return false; }
+        uint64_t need = (uint64_t) meta.bytes() + kFileTables;
+        for (const auto& s : kv)
+            for (const size_t n : s.sizes) need += (uint64_t) n + 64;
+        return put_with(meta, need, [&](const std::string& path, size_t& written, std::string& e,
+                                        const SessionWriteOptions& o, SessionStatus* st) {
+            return session_file_write(path, meta, kv, id, written, e, o, st);
+        }, id, error, serial_out, write_opts, kind, keep);
+    }
+
+    /// Protect entry `serial` from eviction / supersession while a restore is making room to read it back (0 clears).
+    void guard(uint64_t serial) { std::lock_guard<std::mutex> lk(mu_); guarded_ = serial; }
 
 private:
-    bool put_with(const SavedConversation& image, const std::vector<SessionKvSource>* sources, uint64_t payload,
-                  const SessionFileIdentity& id, std::string& error, uint64_t* serial_out,
-                  const SessionWriteOptions& options) {
-        const size_t stages = image.stage_images.size();
-        std::string full_reason;
-        // Hash each checkpoint once outside mu_ so append planning (and full-file commit) never hold mu_ while hashing
-        // and never hash the same checkpoint twice.
-        std::vector<uint64_t> ckpt_hashes;
-        if (stages == 0 && !image.checkpoints.empty()) {
-            ckpt_hashes.resize(image.checkpoints.size());
-            for (size_t k = 0; k < image.checkpoints.size(); ++k)
-                ckpt_hashes[k] = session_checkpoint_hash(image.checkpoints[k]);
-        }
-
-        // ---- Try the append-segment path first for single-stage entries when a compatible unpinned prefix chain exists ----
-        if (stages == 0) {
-            bool append_mode = false;
-            uint64_t target_serial = 0, target_parent_hash = 0, target_base_tokens = 0, seg_need = 0;
-            uint32_t target_seq = 0;
-            std::filesystem::path target_base_file, seg_path;
-            std::vector<SessionKvPatchPlan> plan;
-            std::vector<SessionCheckpointMeta> ckpt_plan;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
-                size_t best_i = SIZE_MAX;
-                size_t best_tokens = 0;
-                uint64_t best_seg_bytes = 0;
-                std::vector<SessionKvPatchPlan> best_plan;
-                std::vector<SessionCheckpointMeta> best_ckpt_plan;
-                size_t best_refused_tokens = 0;
-                int best_refused_rank = -1;   // prefer same-identity refusals (rank 1) over identity mismatches (rank 0)
-                std::string best_refused_reason;
-                auto note_refused = [&](size_t toks, std::string why) {
-                    const int rank = why.rfind("identity", 0) == 0 ? 0 : 1;
-                    if (rank > best_refused_rank || (rank == best_refused_rank && toks >= best_refused_tokens)) {
-                        best_refused_rank = rank;
-                        best_refused_tokens = toks;
-                        best_refused_reason = std::move(why);
-                    }
-                };
-                for (size_t i = 0; i < entries_.size(); ++i) {
-                    if (entries_[i].peer || !same_conversation_tokens(entries_[i], image)) continue;   // (a peer's chain is never grown)
-                    const size_t etoks = entries_[i].live.ids.size();
-                    if (entries_[i].stages > 0) { note_refused(etoks, "stages (layer split uses full files)"); continue; }
-                    if (pinned_locked(i)) { note_refused(etoks, "pinned (serial " + std::to_string(entries_[i].serial) + ")"); continue; }
-                    if (is_appending_locked(entries_[i].file) || has_deferred_remove_locked(entries_[i].file)) {
-                        note_refused(etoks, "appending");
-                        continue;
-                    }
-                    std::vector<SessionKvPatchPlan> cand_plan;
-                    std::vector<SessionCheckpointMeta> cand_ckpt_plan;
-                    uint64_t cand_bytes = 0;
-                    std::string why;
-                    if (can_append_to(entries_[i], image, sources, id, ckpt_hashes, cand_plan, cand_ckpt_plan, cand_bytes, &why)) {
-                        if (etoks > best_tokens) {
-                            best_i = i;
-                            best_tokens = etoks;
-                            best_seg_bytes = cand_bytes;
-                            best_plan = std::move(cand_plan);
-                            best_ckpt_plan = std::move(cand_ckpt_plan);
-                        }
-                    } else if (!why.empty()) {
-                        note_refused(etoks, std::move(why));
-                    }
-                }
-                if (best_i != SIZE_MAX) {
-                    const uint64_t target_bytes = entries_[best_i].bytes;
-                    const uint64_t t_serial = entries_[best_i].serial;
-                    if (best_seg_bytes <= budget_.cap && target_bytes <= budget_.cap - best_seg_bytes &&
-                        budget_.reserved <= budget_.cap - best_seg_bytes - target_bytes) {
-                        // Pre-allocate all paths and vector capacity before budget_.reserve so nothing between
-                        // budget_.reserve and AppendGuard construction can throw std::bad_alloc.
-                        std::filesystem::path pre_base = entries_[best_i].file;
-                        std::filesystem::path pre_base_vec = pre_base;
-                        const uint32_t pre_seq = (uint32_t) (entries_[best_i].segments.size() + 1);
-                        std::filesystem::path pre_seg = SpillNamespace::seg_for(pre_base, pre_seq);
-                        appending_bases_.reserve(appending_bases_.size() + 1);
-                        bool reserved_seg = false;
-                        while (!(reserved_seg = budget_.reserve(best_seg_bytes))) {
-                            size_t victim = SIZE_MAX;
-                            for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                                if (entries_[i].serial != t_serial && !pinned_locked(i) &&
-                                    !is_appending_locked(entries_[i].file) && superseded_by(entries_[i], image))
-                                    victim = i;
-                            if (victim == SIZE_MAX) victim = lru_locked(t_serial);
-                            if (victim == SIZE_MAX) break;
-                            drop_locked(victim);
-                        }
-                        const size_t ti = index_locked(t_serial);
-                        if (reserved_seg && ti != SIZE_MAX && !pinned_locked(ti) &&
-                            entries_[ti].file == pre_base && entries_[ti].segments.size() + 1 == pre_seq) {
-                            append_mode = true;
-                            target_serial = t_serial;
-                            target_base_file = std::move(pre_base);
-                            target_parent_hash = entries_[ti].tail_hash;
-                            target_base_tokens = entries_[ti].live.ids.size();
-                            target_seq = pre_seq;
-                            seg_path = std::move(pre_seg);
-                            seg_need = best_seg_bytes;
-                            plan = std::move(best_plan);
-                            ckpt_plan = std::move(best_ckpt_plan);
-                            appending_bases_.push_back(std::move(pre_base_vec));
-                        } else {
-                            if (reserved_seg) budget_.finish(best_seg_bytes, 0);
-                            if (!reserved_seg) full_reason = "size (tier budget)";
-                            else if (ti != SIZE_MAX && pinned_locked(ti)) full_reason = "pinned (serial " + std::to_string(t_serial) + ")";
-                            else full_reason = "appending";
-                        }
-                    } else {
-                        full_reason = "size (tier budget)";
-                    }
-                } else if (!best_refused_reason.empty()) {
-                    full_reason = std::move(best_refused_reason);
-                }
+    template <class WriteFn>
+    bool put_with(const SavedConversation& image, uint64_t need, WriteFn&& write_fn,
+                  const SessionFileIdentity& id, std::string& error,
+                  uint64_t* serial_out, const SessionWriteOptions& write_opts,
+                  SessionError* kind, uint64_t keep) {
+        if (kind) *kind = SessionError::none;
+        const States st_img = states(image);
+        uint64_t beside = 0;
+        uint64_t serial = 0;
+        std::filesystem::path f;
+        Pending pending{*this};   // (before the lock: it takes the lock itself when it ends)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            std::vector<char> go;
+            if (!plan_locked(st_img, need, go, error, write_opts, kind, keep, &beside)) return false;
+            f = ns_.file_for(next_serial_);
+            pending.file = f;
+            pending.marked.reserve(go.size());
+            for (size_t i = go.size(); i-- > 0;) {
+                if (go[i] == kReplaced) { ++entries_[i].leaving; pending.marked.push_back(entries_[i].serial); }
+                else if (go[i] == kEvicted) drop_locked(i);
             }
-
-            if (append_mode) {
-                struct AppendGuard {
-                    ConversationSpill* self;
-                    const std::filesystem::path& base;
-                    const std::filesystem::path& seg;
-                    uint64_t reserved;
-                    bool active = true;
-                    bool seg_on_disk = false;
-                    ~AppendGuard() noexcept {
-                        if (!active) return;
-                        try {
-                            std::lock_guard<std::mutex> lk(self->mu_);
-                            self->clear_appending_locked(base);
-                            if (reserved) self->budget_.finish(reserved, 0);
-                            if (seg_on_disk) self->remove_or_defer_locked(base, seg);
-                        } catch (...) {
-                            std::error_code ec;
-                            std::filesystem::remove(seg, ec);
-                        }
-                    }
-                } guard{this, target_base_file, seg_path, seg_need};
-
-                size_t seg_written = 0;
-                SessionStatus st;
-                const bool ok = sources
-                    ? session_segment_write(utf8_path(seg_path), image, *sources, plan, id, target_parent_hash,
-                                            target_seq, target_base_tokens, seg_written, error, options, &st, &ckpt_plan)
-                    : session_segment_write(utf8_path(seg_path), image, plan, id, target_parent_hash,
-                                            target_seq, target_base_tokens, seg_written, error, options, &st, &ckpt_plan);
-                if (!ok) {
-                    if (st.published) {
-                        std::error_code ec;
-                        std::filesystem::remove(seg_path, ec);
-                    }
-                    return false;
-                }
-                guard.seg_on_disk = true;
-                bool fell_back = false;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    const size_t ti = index_locked(target_serial);
-                    if (ti == SIZE_MAX || pinned_locked(ti) ||
-                        entries_[ti].segments.size() + 1 != target_seq ||
-                        entries_[ti].tail_hash != target_parent_hash) {
-                        // Target entry was concurrently removed, modified, or pinned: discard segment and fall back to full write.
-                        full_reason = (ti != SIZE_MAX && pinned_locked(ti))
-                                          ? ("pinned (serial " + std::to_string(target_serial) + ")")
-                                          : "appending";
-                        clear_appending_locked(target_base_file);
-                        guard.active = false;
-                        remove_or_defer_locked(target_base_file, seg_path);
-                        budget_.finish(seg_need, 0);
-                        fell_back = true;
-                    } else {
-                        // Build all allocations BEFORE mutating budget_ or entries_ (strong exception safety).
-                        Entry updated = entries_[ti];
-                        const uint64_t new_serial = next_serial_;
-                        updated.serial = new_serial;
-                        updated.bytes += seg_written;
-                        updated.last_write_bytes = seg_written;
-                        updated.full_reason.clear();
-                        updated.tail_hash = st.payload_hash;
-                        updated.segments.push_back(seg_path);
-                        updated.segment_bytes.push_back(seg_written);
-                        updated.segment_hashes.push_back(st.payload_hash);
-                        updated.live = stub(image.live);
-                        updated.checkpoints.clear();
-                        updated.checkpoints.reserve(image.checkpoints.size());
-                        for (const auto& c : image.checkpoints) updated.checkpoints.push_back(stub(c));
-                        updated.checkpoint_meta = std::move(ckpt_plan);
-                        for (auto& cm : updated.checkpoint_meta) cm.is_ref = false;   // resolved inline origins
-                        updated.kv = sources ? session_kv_meta_of(*sources) : session_kv_meta_of(image);
-                        updated.used = tick_ + 1;
-
-                        bool meta_published = false;
-                        const bool meta_ok = !ns_.persistent() ||
-                            meta_write(updated.file, updated, id, &meta_published, meta_post_rename_fail_);
-                        if (!meta_ok && !meta_published) {
-                            clear_appending_locked(target_base_file);
-                            guard.active = false;
-                            remove_or_defer_locked(target_base_file, seg_path);
-                            budget_.finish(seg_need, 0);
-                            error = "the entry's index file could not be written";
-                            return false;
-                        }
-                        // Non-throwing commit point: when meta_published is true, the on-disk .meta already
-                        // references seg_path, so commit in-memory state and budget to match disk even if dir fsync failed.
-                        ++next_serial_;
-                        ++tick_;
-                        clear_appending_locked(target_base_file);
-                        guard.active = false;
-                        budget_.finish(seg_need, seg_written);
-                        entries_[ti] = std::move(updated);
-                        for (size_t i = entries_.size(); i-- > 0;)
-                            if (!pinned_locked(i) && entries_[i].serial != new_serial && superseded_by(entries_[i], image))
-                                drop_locked(i);
-                        while (budget_.over() && entries_.size() > 1) {
-                            const size_t v = lru_locked();
-                            if (v == SIZE_MAX || entries_[v].serial == new_serial) break;
-                            drop_locked(v);
-                        }
-                        if (serial_out) *serial_out = new_serial;
-                        if (!meta_ok) {
-                            error = "the entry's index file was replaced, but flushing its directory failed";
-                            return false;
-                        }
-                        return true;
-                    }
-                }
-                if (!fell_back) return true;
-            }
+            budget_.reserved += need;   // (not reserve(): what is leaving may pass the cap)
+            pending.reserved = need;
+            serial = next_serial_++;
         }
+        size_t written = 0;
+        SessionWriteOptions o = write_opts;
+        if (o.min_free_bytes) o.min_free_bytes += beside;
+        SessionStatus st;
+        if (!write_fn(f.string(), written, error, o, &st)) {
+            if (kind) *kind = st.error;
+            return false;
+        }
+        Entry e;
+#ifdef STRATA_WITH_LOOP
+        e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+#else
+        e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+#endif
+        e.live = stub(image.live);
+        for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ns_.persistent() && !meta_write(f, e, id)) {
+            error = "the entry's index file could not be written";
+            if (kind) *kind = SessionError::io;
+            return false;
+        }
+        entries_.reserve(entries_.size() + 1);   // (nothing throws from here until it is listed)
+        budget_.finish(need, written);
+        e.used = ++tick_;
+        entries_.push_back(std::move(e));
+        pending.listed = true;
+        // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
+        for (size_t i = entries_.size() - 1; i-- > 0;)   // (all but the new one, the last)
+            if ((keep == 0 || entries_[i].serial != keep) &&
+                (guarded_ == 0 || entries_[i].serial != guarded_) &&
+                superseded_by(entries_[i], st_img)) drop_locked(i);
+        while (budget_.used + budget_.reserved > budget_.cap + leaving_locked()) {   // (a file larger than its estimate)
+            const size_t victim = lru_locked({}, keep);
+            if (victim == SIZE_MAX || victim + 1 == entries_.size()) break;   // (never the new one)
+            drop_locked(victim);
+        }
+        if (serial_out) *serial_out = serial;
+        return true;
+    }
 
-        // ---- Full session file path (and layer-split full files) ----
-        if (payload > UINT64_MAX - (uint64_t(1) << 20)) { error = "larger than the whole SSD tier"; return false; }
-        const uint64_t need = payload + (uint64_t(1) << 20);   // the payload and the file's own tables
+public:
+#else
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
+        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
-            if (stages > 0 && full_reason.empty()) {
-                for (size_t i = 0; i < entries_.size(); ++i)
-                    if (same_conversation_tokens(entries_[i], image)) {
-                        full_reason = "stages (layer split uses full files)";
-                        break;
-                    }
-            }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (!pinned_locked(i) && superseded_by(entries_[i], image)) victim = i;
+                    if (superseded_by(entries_[i], image)) victim = i;
                 if (victim == SIZE_MAX) victim = lru_locked();
-                if (victim == SIZE_MAX) { error = "no room in the SSD tier (the rest is pinned)"; return false; }
+                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
-            try {
-                serial = next_serial_++;
-                f = ns_.file_for(serial);
-            } catch (...) {
-                budget_.finish(need, 0);
-                throw;
-            }
+            serial = next_serial_++;
+            f = ns_.file_for(serial);
         }
-        struct FullWriteGuard {
-            ConversationSpill* self;
-            const std::filesystem::path& file;
-            size_t stages;
-            uint64_t reserved;
-            bool active = true;
-            ~FullWriteGuard() noexcept {
-                if (!active) return;
-                try {
-                    std::lock_guard<std::mutex> lk(self->mu_);
-                    if (reserved) self->budget_.finish(reserved, 0);
-                } catch (...) {}
-                remove_files(file, stages);
-            }
-        } full_guard{this, f, stages, need};
-
-        size_t base_written = 0;
         size_t written = 0;
-        SessionStatus st;
-        bool ok = sources
-            ? session_file_write(utf8_path(f), image, *sources, id, base_written, error, options, &st)
-            : session_file_write(utf8_path(f), image, id, base_written, error, options, &st);
-        written = base_written;
-        std::vector<uint64_t> st_bytes;
-        st_bytes.reserve(stages);
-        for (size_t k = 0; ok && k < stages; ++k) {
-            size_t w = 0;
-            ok = session_file_write(utf8_path(stage_file(f, k)), image.stage_images[k], id, w, error, options);
-            if (ok) {
-                st_bytes.push_back(w);
-                written += w;
-            }
+        const bool ok = session_file_write(f.string(), image, id, written, error, write_opts);
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
         }
-        if (!ok) return false;   // full_guard releases need reservation and deletes any written files
         Entry e;
-        e.serial = serial;
-        e.file = f;
-        e.bytes = written;
-        e.stages = stages;
-        e.base_bytes = base_written;
-        e.base_hash = st.payload_hash;
-        e.tail_hash = st.payload_hash;
-        e.last_write_bytes = written;
-        e.full_reason = std::move(full_reason);
-        e.stage_bytes = std::move(st_bytes);
-        e.id = id;
-        e.geometry = image.geometry;
-        e.layer_lo = image.layer_lo;
-        e.layer_hi = image.layer_hi;
-        e.cvec = image.cvec;
+        if (ok) {
 #ifdef STRATA_WITH_LOOP
-        e.loop_key = image.loop_key;
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+#else
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
-        e.live = stub(image.live);
-        for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
-        if (stages == 0) {
-            e.checkpoint_meta.resize(image.checkpoints.size());
-            for (size_t k = 0; k < image.checkpoints.size(); ++k) {
-                SessionCheckpointMeta cm;
-                cm.is_ref = false;
-                cm.source_seq = 0;
-                cm.source_index = (uint32_t) k;
-                cm.token_count = image.checkpoints[k].ids.size();
-                cm.content_hash = ckpt_hashes[k];
-                cm.state_bytes = session_checkpoint_state_bytes(image.checkpoints[k]);
-                cm.used = image.checkpoints[k].used;
-                e.checkpoint_meta[k] = cm;
-            }
-            e.kv = sources ? session_kv_meta_of(*sources) : session_kv_meta_of(image);
+            e.live = stub(image.live);
+            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
         std::lock_guard<std::mutex> lk(mu_);
-        entries_.reserve(entries_.size() + 1);   // allocate before publishing .meta so push_back cannot throw
-        bool meta_published = false;
-        const bool meta_ok = !ns_.persistent() || meta_write(f, e, id, &meta_published, meta_post_rename_fail_);
-        if (!meta_ok && !meta_published) {
+        budget_.finish(need, ok ? written : 0);
+        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            budget_.drop(written);
             error = "the entry's index file could not be written";
-            return false;   // full_guard releases need reservation and deletes files
-        }
-        // Non-throwing commit point: when meta_published is true, conv-N.meta and the session files are already
-        // published on disk, so commit them into entries_ and budget_ to match disk even if dir fsync failed.
-        // Push before superseded_by (which allocates vector copies) so a bad_alloc there cannot orphan the entry.
-        full_guard.active = false;
-        budget_.finish(need, written);
-        e.used = ++tick_;
-        entries_.push_back(std::move(e));
-        for (size_t i = entries_.size(); i-- > 0;)
-            if (!pinned_locked(i) && entries_[i].serial != serial && superseded_by(entries_[i], image)) drop_locked(i);
-        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate; never the entry just written)
-            const size_t v = lru_locked();
-            if (v == SIZE_MAX || entries_[v].serial == serial) break;
-            drop_locked(v);
-        }
-        if (serial_out) *serial_out = serial;
-        if (!meta_ok) {
-            error = "the entry's index file was replaced, but flushing its directory failed";
             return false;
         }
+        if (!ok) return false;
+        e.used = ++tick_;
+        // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (superseded_by(entries_[i], image)) drop_locked(i);
+        entries_.push_back(std::move(e));
+        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
+            const size_t victim = lru_locked();
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim);
+        }
+        if (serial_out) *serial_out = serial;
         return true;
     }
-
-public:
-
-    /// Entry `serial` stands for a conversation in use that was not written again: it counts as just used (the LRU, and the
-    /// adoption order after a restart).  False when it is gone, or when the tier is not persistent (a read erases the entry).
-    bool touch(uint64_t serial) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const size_t i = index_locked(serial);
-        if (i == SIZE_MAX || !(entries_[i].peer || ns_.persistent())) return false;
-        entries_[i].used = ++tick_;
-        if (entries_[i].peer) return true;   // (nothing is touched in another replica's folder)
-        std::error_code ec;
-        std::filesystem::last_write_time(meta_path(entries_[i].file), std::filesystem::file_time_type::clock::now(), ec);
-        return true;
-    }
+#endif
 
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
@@ -844,126 +612,56 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (assembling its base + chained segments; a torn or damaged last segment is
-    /// ignored and the entry reads back at its previous valid length).  Supports `limits.on_kv_layer` streamed reads for
-    /// both single-file and chained entries, and multi-stage reads via `stage_limits`.  In non-persistent mode removes the
-    /// entry and every file in its chain/split; in persistent mode leaves it in place (repairing any rolled-back tail
-    /// segments on disk, and dropping the entry only on invalid/corrupt files or stage mismatch — never transient RAM/IO).
+    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry on success
+    /// (unless persistent or peer). False: `out` is unchanged. Both persistent and default temporary tiers keep an entry
+    /// that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation failed): the file stays intact
+    /// and reads back once RAM allows (Q4-73 / #8357).
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, const std::vector<SessionReadLimits>& stage_limits = {}, bool* ram_short = nullptr) {
+                     std::string& error, bool* ram_short = nullptr) {
         if (ram_short) *ram_short = false;
         std::filesystem::path f;
-        std::vector<std::filesystem::path> segs;
-        size_t stages = 0;
-        bool keep = false, peer = false;
+        bool peer = false, keep_after_ok = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
-            segs = entries_[i].segments;
-            stages = (size_t) entries_[i].stages;
             peer = entries_[i].peer;
-            keep = peer || ns_.persistent();
-            if (keep) {   // kept: a restart finds it again; pinned until this read finishes so concurrent drops defer unlink
-                entries_[i].used = ++tick_;
-                pin_reader_locked(f);
-            }
-            if (keep && !peer) {   // (nothing is touched in another replica's folder)
+            keep_after_ok = peer || ns_.persistent();
+            entries_[i].used = ++tick_;
+            if (!peer && ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
             }
-            if (!keep) {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-            }
         }
-        struct ReaderGuard {
-            ConversationSpill* self;
-            std::filesystem::path base;
-            bool active;
-            void release() { if (active) { active = false; self->unpin_reader(base); } }
-            ~ReaderGuard() { release(); }
-        } rguard{this, f, keep};
-
         SavedConversation image;
-        SessionChainReadResult res;
+        size_t read = 0;
         SessionStatus st;
-        const bool stage_mismatch = stages != stage_limits.size();
-        bool ok = !stage_mismatch;
-        bool caller_refused = false;
-        SessionReadLimits eff_limits = limits;
-        if (keep && limits.on_kv_layer) {
-            eff_limits.on_kv_layer = [&](const SavedConversation& h, size_t layer, ConversationKv& kv, std::string& why) {
-                const bool accepted = limits.on_kv_layer(h, layer, kv, why);
-                if (!accepted) caller_refused = true;
-                return accepted;
-            };
-        }
-        if (stage_mismatch) {
-            error = "saved with " + std::to_string(stages) + " later stages, this engine has " + std::to_string(stage_limits.size());
-            st.error = SessionError::invalid;
-        }
-        if (ok) try {
-            if (stages > 0 || segs.empty()) {
-                size_t read = 0;
-                ok = session_file_read(utf8_path(f), id, image, read, error, eff_limits, &st);
-                res.bytes = read;
-                res.tail_hash = st.payload_hash;
-                for (size_t k = 0; ok && k < stages; ++k) {
-                    SavedConversation part;
-                    SessionStatus pst;
-                    SessionReadLimits stage_eff = stage_limits[k];
-                    if (keep && stage_limits[k].on_kv_layer) {
-                        const auto& orig = stage_limits[k].on_kv_layer;
-                        stage_eff.on_kv_layer = [&](const SavedConversation& h, size_t layer, ConversationKv& kv, std::string& why) {
-                            const bool accepted = orig(h, layer, kv, why);
-                            if (!accepted) caller_refused = true;
-                            return accepted;
-                        };
-                    }
-                    ok = session_file_read(utf8_path(stage_file(f, k)), id, part, read, error, stage_eff, &pst);
-                    if (!ok) st = pst;
-                    else image.stage_images.push_back(std::move(part));
-                }
-            } else {
-                std::vector<std::string> seg_strs;
-                seg_strs.reserve(segs.size());
-                for (const auto& s : segs) seg_strs.push_back(utf8_path(s));
-                ok = session_chain_read(utf8_path(f), seg_strs, id, image, error, eff_limits,
-                                        SessionChainReadOptions{/*allow_tail_rollback=*/true}, &res, &st);
-            }
+        bool ok = false;
+        try {
+            ok = session_file_read(f.string(), id, image, read, error, limits, &st);
         } catch (const std::bad_alloc&) {
-            ok = false;
             st.error = SessionError::memory;
             error = "not enough RAM to read it";
         }
-        rguard.release();
         const bool short_of_ram = !ok && st.error == SessionError::memory;
         if (ram_short) *ram_short = short_of_ram;
-        if (!keep) {
-            std::error_code ec;
-            for (const auto& s : segs) std::filesystem::remove(s, ec);
-            remove_files(f, stages);
-        } else if (!ok) {
-            // (a file that does not read back is not tried again; one refused for RAM is; a peer's entry is only forgotten)
-            if (!caller_refused && !short_of_ram &&
-                (peer || (!st.limit_exceeded && (stage_mismatch || st.error == SessionError::invalid))))
-                drop_serial(serial);
-        } else if (stages == 0 && res.used_segments < segs.size()) {
-            std::vector<ConversationCheckpoint> ckpts;
-            ckpts.reserve(image.checkpoints.size());
-            for (const auto& c : image.checkpoints) ckpts.push_back(stub(c));
-            std::vector<SessionKvMeta> kv_meta = !res.kv.empty() ? std::move(res.kv) : session_kv_meta_of(image);
-            repair_rolled_back(serial, segs.size(), res.used_segments, res.tail_hash,
-                               stub(image.live), std::move(ckpts), std::move(res.checkpoint_meta), std::move(kv_meta), id);
+        if (ok) {
+            if (!keep_after_ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t i = index_locked(serial);
+                if (i != SIZE_MAX) drop_locked(i);
+            }
+            out = std::move(image);
+        } else if (!short_of_ram) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i != SIZE_MAX) {
+                if (entries_[i].peer) entries_.erase(entries_.begin() + (std::ptrdiff_t) i);   // (another replica's file stays)
+                else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
+            }
         }
-        if (ok) out = std::move(image);
         return ok;
-    }
-    bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, bool* ram_short) {
-        return take_serial(serial, id, limits, out, error, {}, ram_short);
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
         uint64_t serial = 0;
@@ -975,88 +673,8 @@ public:
         return take_serial(serial, id, limits, out, error);
     }
 
-    /// Layer-by-layer read of single-stage entry `serial`: streams metadata via `on_meta`, then each complete K/V layer
-    /// 0..N-1 in order via `on_layer` (assembling base + all valid segments per layer with peak RAM about one layer).
-    bool take_layers_serial(
-        uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits,
-        const std::function<bool(SavedConversation&& meta, size_t layer_count)>& on_meta,
-        const std::function<bool(size_t layer_index, ConversationKv&& kv)>& on_layer,
-        std::string& error) {
-        std::filesystem::path f;
-        std::vector<std::filesystem::path> segs;
-        size_t stages = 0;
-        bool keep = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            const size_t i = index_locked(serial);
-            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
-            if (entries_[i].stages > 0) { error = "layer-split entries cannot be read with take_layers_serial"; return false; }
-            f = entries_[i].file;
-            segs = entries_[i].segments;
-            stages = (size_t) entries_[i].stages;
-            keep = entries_[i].peer || ns_.persistent();
-            if (keep) {
-                entries_[i].used = ++tick_;
-                pin_reader_locked(f);
-            }
-            if (keep && !entries_[i].peer) {
-                std::error_code ec;
-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            }
-            if (!keep) {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-            }
-        }
-        struct ReaderGuard {
-            ConversationSpill* self;
-            std::filesystem::path base;
-            bool active;
-            void release() { if (active) { active = false; self->unpin_reader(base); } }
-            ~ReaderGuard() { release(); }
-        } rguard{this, f, keep};
-
-        std::vector<std::string> seg_strs;
-        seg_strs.reserve(segs.size());
-        for (const auto& s : segs) seg_strs.push_back(utf8_path(s));
-        ConversationCheckpoint live_stub;
-        std::vector<ConversationCheckpoint> ckpt_stubs;
-        SessionChainReadResult res;
-        SessionStatus st;
-        bool cancelled = false;
-        const bool ok = session_chain_read_layers(
-            utf8_path(f), seg_strs, id,
-            [&](SavedConversation&& meta, size_t layer_count) {
-                if (keep && !segs.empty()) {
-                    live_stub = stub(meta.live);
-                    ckpt_stubs.clear();
-                    ckpt_stubs.reserve(meta.checkpoints.size());
-                    for (const auto& c : meta.checkpoints) ckpt_stubs.push_back(stub(c));
-                }
-                if (on_meta && !on_meta(std::move(meta), layer_count)) { cancelled = true; return false; }
-                return true;
-            },
-            [&](size_t layer_idx, ConversationKv&& kv) {
-                if (on_layer && !on_layer(layer_idx, std::move(kv))) { cancelled = true; return false; }
-                return true;
-            },
-            error, limits, SessionChainReadOptions{/*allow_tail_rollback=*/true}, &res, &st);
-        rguard.release();
-        if (!keep) {
-            std::error_code ec;
-            for (const auto& s : segs) std::filesystem::remove(s, ec);
-            remove_files(f, stages);
-        } else if (!ok) {
-            if (!cancelled && !st.limit_exceeded && st.error == SessionError::invalid) drop_serial(serial);
-        } else if (res.used_segments < segs.size()) {
-            repair_rolled_back(serial, segs.size(), res.used_segments, res.tail_hash,
-                               std::move(live_stub), std::move(ckpt_stubs), std::move(res.checkpoint_meta), std::move(res.kv), id);
-        }
-        return ok;
-    }
-
     void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
-    /// Drops entry `serial` and its whole chain or stage files; false when it was not listed.
+    /// Drops entry `serial` and its file; false when it was not listed.
     bool drop_serial(uint64_t serial) {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
@@ -1064,25 +682,33 @@ public:
         drop_locked(i);
         return true;
     }
-    /// A snapshot of the same conversation is being parked, grown past these tokens: deletes the unpinned entries
-    /// (base, segments/stage files, and index file) whose live tokens are a prefix of `image_live` (same steering and
-    /// pictures) - they would never be read again.  Returns the token counts of the deleted entries.
+    /// A snapshot of the same conversation is being parked, grown past these tokens: deletes the entries (file and index file)
+    /// whose live tokens are a prefix of `image_live` (same steering and pictures) - they would never be read again.  Returns the
+    /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {},
+                                        uint64_t keep_serial = 0) {
 #else
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                                        const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        const std::vector<ConversationCheckpoint>& checks = {}, uint64_t keep_serial = 0) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
+#if defined(STRATA_Q4_LITE)
+            if ((keep_serial != 0 && entries_[i].serial == keep_serial) ||
+                (guarded_ != 0 && entries_[i].serial == guarded_)) continue;
+#else
+            if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
+#endif
+            else
 #ifdef STRATA_WITH_LOOP
-            if (!pinned_locked(i) && !(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #else
-            if (!pinned_locked(i) && !(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec)) &&
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #endif
         return out;
@@ -1117,15 +743,16 @@ public:
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
+#if defined(STRATA_Q4_LITE)
+        guarded_ = 0;
+#endif
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
-        pinned_ = 0;
         peers_.clear();
         ns_.close();
     }
 
 private:
-    static constexpr uint64_t kMaxStages = 64;   // an index file naming more later stages is not adopted
     uint64_t disk_bytes_locked(bool peers = false) const {   // the session and index files of the own (or peer) entries
         uint64_t b = 0;
         for (const auto& e : entries_) {
@@ -1142,13 +769,10 @@ private:
             if (entries_[i].serial == serial) return i;
         return SIZE_MAX;
     }
-    static std::string utf8_path(const std::filesystem::path& p) {
-        const auto u8 = p.u8string();
-        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-    }
+    bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     /// `conv-<serial>.session` / `.meta`: the serial in a file name (false for anything else)
     static bool serial_of(const std::filesystem::path& p, uint64_t& out) {
-        const std::string n = utf8_path(p.stem());
+        const std::string n = p.stem().string();
         if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
         out = 0;
         for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
@@ -1214,29 +838,28 @@ private:
         return m;
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
-    /// later stage `k`'s file beside entry file `f` (conv-N.session -> conv-N-s<k+1>.session)
-    static std::filesystem::path stage_file(const std::filesystem::path& f, size_t k) {
-        return f.parent_path() / (utf8_path(f.stem()) + "-s" + std::to_string(k + 1) + ".session");
-    }
-    /// entry file `f` and its `stages` later stages' files (whichever exist)
-    static void remove_files(const std::filesystem::path& f, size_t stages) {
-        std::error_code ec;
-        std::filesystem::remove(f, ec);
-        for (size_t k = 0; k < stages; ++k) std::filesystem::remove(stage_file(f, k), ec);
-    }
-    /// the least recently used unpinned entry this process wrote (a peer's are never evicted here), excluding `exclude_serial` (SIZE_MAX: none); prefers entries not actively being appended to
-    size_t lru_locked(uint64_t exclude_serial = 0) const {
-        size_t best_idle = SIZE_MAX, best_any = SIZE_MAX;
+    /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
+#if defined(STRATA_Q4_LITE)
+    size_t lru_locked(const std::vector<char>& go = {}, uint64_t keep = 0) const {
+        size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].peer || pinned_locked(i) || (exclude_serial != 0 && entries_[i].serial == exclude_serial)) continue;
-            if (best_any == SIZE_MAX || entries_[i].used < entries_[best_any].used) best_any = i;
-            if (!is_appending_locked(entries_[i].file) &&
-                (best_idle == SIZE_MAX || entries_[i].used < entries_[best_idle].used))
-                best_idle = i;
+            const Entry& e = entries_[i];
+            if (e.peer || e.leaving || (keep != 0 && e.serial == keep) ||
+                (guarded_ != 0 && e.serial == guarded_) || (!go.empty() && go[i])) continue;
+            if (b == SIZE_MAX || e.used < entries_[b].used) b = i;
         }
-        return best_idle != SIZE_MAX ? best_idle : best_any;
+        return b;
     }
-    bool pinned_locked(size_t i) const { return pinned_ != 0 && entries_[i].serial == pinned_; }
+#else
+    size_t lru_locked() const {
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].peer) continue;
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
+        return b;
+    }
+#endif
     /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
     static bool same_live(const Entry& e, const std::vector<int32_t>& ids,
                           const std::vector<ConversationImageKey>& imgs, bool cvec
@@ -1250,6 +873,121 @@ private:
 #endif
                && e.live.ids == ids && e.live.imgs == imgs;
     }
+#if defined(STRATA_Q4_LITE)
+    /// put()'s promises while its file is written: whichever way it ends without the entry listed, an exception too, the file and
+    /// its reservation go.  Its marks on the entries it replaces go in every case.
+    struct Pending {
+        ConversationSpill& tier;
+        std::filesystem::path file{};
+        uint64_t reserved = 0;
+        std::vector<uint64_t> marked{};
+        bool listed = false;
+        ~Pending() {
+            const bool undo = reserved != 0 && !listed;
+            if (undo) {
+                std::error_code ec;
+                std::filesystem::remove(file, ec);
+                std::filesystem::remove(meta_path(file), ec);
+            }
+            std::lock_guard<std::mutex> lk(tier.mu_);
+            if (undo) tier.budget_.finish(reserved, 0);
+            for (const uint64_t serial : marked) {
+                const size_t i = tier.index_locked(serial);
+                if (i != SIZE_MAX) --tier.entries_[i].leaving;
+            }
+        }
+    };
+    uint64_t leaving_locked() const {
+        uint64_t n = 0;
+        for (const auto& e : entries_) if (e.leaving) n += e.bytes;
+        return n;
+    }
+    static constexpr uint64_t kFileTables = uint64_t(1) << 20;
+    enum : char { kStays = 0, kEvicted, kReplaced };
+    std::optional<uint64_t> disk_free() const {
+        uint64_t n = 0;
+        if (tier_disk_probe) return tier_disk_probe(n) ? std::optional<uint64_t>(n) : std::nullopt;
+        std::error_code ec;
+        const auto s = std::filesystem::space(ns_.dir(), ec);
+        return ec ? std::nullopt : std::optional<uint64_t>(s.available);
+    }
+    /// Combined #11822 (disk-min preflight + keep) and #11823 (keep replaced entries until commit unless disk needs their room).
+    bool plan_locked(const States& image, uint64_t need, std::vector<char>& go, std::string& error,
+                     const SessionWriteOptions& write_opts = {}, SessionError* kind = nullptr,
+                     uint64_t keep = 0, uint64_t* beside_out = nullptr) const {
+        if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+        if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+        go.assign(entries_.size(), kStays);
+        uint64_t replaced = 0, freed = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].peer) continue;
+            if ((keep == 0 || entries_[i].serial != keep) &&
+                (guarded_ == 0 || entries_[i].serial != guarded_) &&
+                superseded_by(entries_[i], image)) go[i] = kReplaced;
+            if (go[i] == kReplaced || entries_[i].leaving) replaced += entries_[i].bytes;
+        }
+        while (budget_.used - replaced - freed + budget_.reserved > budget_.cap - need) {
+            const size_t victim = lru_locked(go, keep);
+            if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
+            go[victim] = kEvicted;
+            freed += entries_[victim].bytes;
+        }
+        const uint64_t beside = index_bytes(image) + budget_.reserved;
+        if (beside_out) *beside_out = beside;
+        const uint64_t want = need + beside;
+        if (write_opts.min_free_bytes) {
+            SessionError why = SessionError::none;
+            uint64_t avail = 0;
+            while (!session_space_ok(ns_.file_for(next_serial_).string(), want, write_opts, error, &why, &avail, freed)) {
+                size_t victim = SIZE_MAX;
+                if (why == SessionError::storage) {
+                    // Try evicting non-replaced LRU entries first; then convert replaced entries to evicted if disk needs them.
+                    victim = lru_locked(go, keep);
+                    if (victim == SIZE_MAX) {
+                        for (size_t i = 0; i < go.size(); ++i) {
+                            if (go[i] == kReplaced && !entries_[i].leaving) { victim = i; break; }
+                        }
+                    }
+                }
+                if (victim == SIZE_MAX) {
+                    auto mib = [](uint64_t n) { return std::to_string(n >> 20) + " MiB"; };
+                    if (why == SessionError::storage)
+                        error = "not enough disk space (" + mib(want) + " with the writes in flight plus a reserve of " + mib(write_opts.min_free_bytes) +
+                                " needed, " + mib(avail) + " free and " + mib(freed) + " in entries that could go)";
+                    if (kind) *kind = why;
+                    return false;
+                }
+                go[victim] = kEvicted;
+                freed += entries_[victim].bytes;
+            }
+            return true;
+        }
+        // No min_free_bytes floor: still check whether replaced entries must go before the write so the disk can hold it.
+        const std::optional<uint64_t> have = disk_free();
+        uint64_t first = 0;
+        for (size_t i = 0; i < go.size(); ++i) if (go[i] == kReplaced && !entries_[i].leaving) first += entries_[i].bytes;
+        if (!have || *have + freed + first < want) return true;
+        for (size_t i = 0; i < go.size() && *have + freed < want; ++i)
+            if (go[i] == kReplaced && !entries_[i].leaving) {
+                go[i] = kEvicted;
+                freed += entries_[i].bytes;
+            }
+        return true;
+    }
+    static uint64_t index_bytes(const States& image) {
+        auto one = [](const auto& ids, const auto& imgs) { return 16 + ids.size() * sizeof(int32_t) + imgs.size() * 16; };
+        uint64_t n = 64 + one(image.ids, image.imgs);
+        for (const auto& c : image.checkpoints) n += one(c.ids, c.imgs);
+        return n;
+    }
+    static bool superseded_by(const Entry& e, const States& image) {
+#ifdef STRATA_WITH_LOOP
+        return superseded_by(e, image.ids, image.imgs, image.cvec, image.loop_key, image.checkpoints);
+#else
+        return superseded_by(e, image.ids, image.imgs, image.cvec, image.checkpoints);
+#endif
+    }
+#endif
     /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
     static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
                               const std::vector<ConversationImageKey>& imgs, bool cvec,
@@ -1269,17 +1007,14 @@ private:
         if (n == 0 || e.cvec != cvec || n > ids.size() ||
 #endif
             !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
-        std::vector<ConversationImageKey> a = e.live.imgs, b;
-        b.reserve(a.size());
-        for (const auto& m : imgs)
-            if (m.start < (int64_t) n) b.push_back(m);
-        if (a.size() != b.size()) return false;
-        auto cmp = [](const ConversationImageKey& x, const ConversationImageKey& y) {
-            return x.start != y.start ? x.start < y.start : x.hash < y.hash;
-        };
-        std::sort(a.begin(), a.end(), cmp);
-        std::sort(b.begin(), b.end(), cmp);
-        return a == b;
+        for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
+            bool found = false;
+            for (const auto& m : imgs) if (m == k) { found = true; break; }
+            if (!found) return false;
+        }
+        size_t within = 0;
+        for (const auto& m : imgs) if (m.start < (int64_t) n) ++within;
+        return within == e.live.imgs.size();
     }
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
 #ifdef STRATA_WITH_LOOP
@@ -1288,178 +1023,44 @@ private:
         return superseded_by(e, image.live.ids, image.live.imgs, image.cvec, image.checkpoints);
 #endif
     }
-    static bool same_conversation_tokens(const Entry& e, const SavedConversation& image) {
-        const size_t n = e.live.ids.size();
-        return n > 0 && n <= image.live.ids.size() &&
-               std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin());
-    }
-    static std::string fmt_size(uint64_t b) {
-        if (b >= (uint64_t(1) << 20)) return std::to_string(b >> 20) + " MiB";
-        if (b >= 1024) return std::to_string(b >> 10) + " KiB";
-        return std::to_string(b) + " B";
-    }
-    static bool can_append_to(const Entry& e, const SavedConversation& image,
-                              const std::vector<SessionKvSource>* sources,
-                              const SessionFileIdentity& id,
-                              const std::vector<uint64_t>& ckpt_hashes,
-                              std::vector<SessionKvPatchPlan>& plan,
-                              std::vector<SessionCheckpointMeta>& ckpt_plan,
-                              uint64_t& seg_bytes,
-                              std::string* reason = nullptr) {
-        auto refuse = [&](std::string r) { if (reason) *reason = std::move(r); return false; };
-        if (e.stages > 0 || !image.stage_images.empty()) return refuse("stages (layer split uses full files)");
-        if (e.id.model != id.model || e.id.config != id.config) return refuse("identity (model/config)");
-        if (e.geometry != image.geometry || e.layer_lo != image.layer_lo || e.layer_hi != image.layer_hi)
-            return refuse("identity (geometry/layers)");
-        const size_t n = e.live.ids.size();
-        if (n == 0 || !superseded_by(e, image)) return refuse("identity (cvec/loop/images)");
-        for (const auto& k : e.live.imgs)
-            if (k.start >= (int64_t) n) return refuse("identity (images)");
-        if (image.live.ids.size() <= n) return refuse("limits (not longer: " + std::to_string(n) + " tokens)");
-        if (e.segments.size() >= kMaxChainSegments)
-            return refuse("limits (segments " + std::to_string(e.segments.size()) + "/" + std::to_string(kMaxChainSegments) + ")");
-        if (e.base_bytes == 0 || e.kv.empty()) return refuse("limits (no base K/V metadata)");
-        const bool planned = sources
-            ? session_segment_plan(n, e.kv, image.live.ids.size(), *sources, plan)
-            : session_segment_plan(n, e.kv, image, plan);
-        if (!planned) return refuse("plan (K/V layout not appendable)");
-        const uint32_t next_seq = (uint32_t) (e.segments.size() + 1);
-        session_checkpoint_plan(e.checkpoints, e.checkpoint_meta, next_seq, image.checkpoints, ckpt_plan,
-                                ckpt_hashes.size() == image.checkpoints.size() ? &ckpt_hashes : nullptr);
-        seg_bytes = sources
-            ? session_segment_size(image, *sources, plan, &ckpt_plan)
-            : session_segment_size(image, plan, &ckpt_plan);
-        if (seg_bytes == 0) return refuse("plan (segment size overflow)");
-        uint64_t existing_seg_bytes = 0;
-        for (uint64_t sb : e.segment_bytes) {
-            if (sb > UINT64_MAX - existing_seg_bytes) return refuse("size (chain bytes overflow)");
-            existing_seg_bytes += sb;
-        }
-        const uint64_t max_seg_total = e.base_bytes / kMaxChainBytesRatioDenom;
-        if (seg_bytes > max_seg_total || existing_seg_bytes > max_seg_total - seg_bytes)
-            return refuse("size (seg " + fmt_size(seg_bytes) + " + chain " + fmt_size(existing_seg_bytes) +
-                          " > cap " + fmt_size(max_seg_total) + ")");
-        return true;
-    }
-    void repair_rolled_back(uint64_t serial, size_t old_seg_count, size_t used_segments, uint64_t new_tail_hash,
-                            ConversationCheckpoint&& new_live, std::vector<ConversationCheckpoint>&& new_ckpts,
-                            std::vector<SessionCheckpointMeta>&& new_ckpt_meta,
-                            std::vector<SessionKvMeta>&& new_kv, const SessionFileIdentity& id) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const size_t i = index_locked(serial);
-        if (i == SIZE_MAX || entries_[i].peer || entries_[i].segments.size() != old_seg_count || used_segments >= old_seg_count) return;
-        Entry& e = entries_[i];
-        uint64_t dropped_bytes = 0;
-        for (size_t k = used_segments; k < e.segments.size(); ++k) {
-            remove_or_defer_locked(e.file, e.segments[k]);
-            dropped_bytes += e.segment_bytes[k];
-        }
-        e.segments.resize(used_segments);
-        e.segment_bytes.resize(used_segments);
-        e.segment_hashes.resize(used_segments);
-        e.bytes -= dropped_bytes < e.bytes ? dropped_bytes : e.bytes;
-        e.last_write_bytes = used_segments == 0 ? e.base_bytes : e.segment_bytes[used_segments - 1];
-        budget_.drop(dropped_bytes);
-        e.tail_hash = new_tail_hash;
-        e.live = std::move(new_live);
-        e.checkpoints = std::move(new_ckpts);
-        e.checkpoint_meta = std::move(new_ckpt_meta);
-        e.kv = std::move(new_kv);
-        if (ns_.persistent()) (void) meta_write(e.file, e, id);   // keep valid rolled-back entry even if .meta write fails transiently
-    }
-    // The index file beside a persistent entry (`conv-N.meta`): what matching and append-planning need, so a restart adopts
-    // the entry (its segment chain or layer-split files) without reading K/V.  Written via a temporary name and a rename.
+    // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
+    // its session file.  Written after the session file is complete, by a temporary name and a rename.
     template <class T> static void put_pod(std::string& b, const T& v) { b.append((const char*) &v, sizeof v); }
     static void put_ckpt(std::string& b, const ConversationCheckpoint& c) {
         put_pod(b, (uint64_t) c.ids.size());
-        if (!c.ids.empty()) b.append((const char*) c.ids.data(), c.ids.size() * sizeof(int32_t));
+        b.append((const char*) c.ids.data(), c.ids.size() * sizeof(int32_t));
         put_pod(b, (uint64_t) c.imgs.size());
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
-    static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id,
-                           bool* published = nullptr, bool fail_after_rename = false) {
-        if (published) *published = false;
-        std::string b = "SPM4";
-        put_pod(b, id.model); put_pod(b, id.config);
-        put_pod(b, (uint8_t) e.cvec);
+    static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
 #ifdef STRATA_WITH_LOOP
-        put_pod(b, e.loop_key);
+        std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
 #else
-        put_pod(b, uint64_t(0));
+        std::string b = "SPM1";
 #endif
-        for (int64_t g : e.geometry) put_pod(b, g);
-        put_pod(b, e.layer_lo); put_pod(b, e.layer_hi);
-        put_pod(b, e.base_bytes); put_pod(b, e.base_hash);
-        put_pod(b, e.stages);
-        for (uint64_t k = 0; k < e.stages; ++k)
-            put_pod(b, k < e.stage_bytes.size() ? e.stage_bytes[(size_t) k] : uint64_t(0));
-        put_pod(b, (uint64_t) e.segments.size());
-        for (size_t j = 0; j < e.segments.size(); ++j) {
-            put_pod(b, (uint32_t) (j + 1));
-            put_pod(b, e.segment_bytes[j]);
-            put_pod(b, e.segment_hashes[j]);
-        }
+        put_pod(b, id.model); put_pod(b, id.config);
+#ifdef STRATA_WITH_LOOP
+        put_pod(b, (uint8_t) e.cvec);
+        if (e.loop_key != 0) put_pod(b, e.loop_key);
+        put_pod(b, e.bytes);
+#else
+        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+#endif
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
-        const bool have_cmeta = e.checkpoint_meta.size() == e.checkpoints.size();
-        for (size_t k = 0; k < e.checkpoints.size(); ++k) {
-            put_ckpt(b, e.checkpoints[k]);
-            put_pod(b, uint8_t(have_cmeta ? 1 : 0));
-            if (have_cmeta) {
-                const auto& cm = e.checkpoint_meta[k];
-                put_pod(b, cm.source_seq);
-                put_pod(b, cm.source_index);
-                put_pod(b, cm.content_hash);
-                put_pod(b, cm.state_bytes);
-            }
-        }
-        put_pod(b, (uint64_t) e.kv.size());
-        for (const auto& m : e.kv) {
-            put_pod(b, (int64_t) m.format);
-            put_pod(b, m.cells); put_pod(b, m.heads); put_pod(b, m.head_dim);
-            put_pod(b, m.page_size); put_pod(b, m.pooled_rows); put_pod(b, m.idx_dim);
-            for (uint64_t s : m.sizes) put_pod(b, s);
-        }
+        for (const auto& c : e.checkpoints) put_ckpt(b, c);
         const std::filesystem::path m = meta_path(f);
         std::filesystem::path t = m;
         t += ".tmp";
         {
-#if defined(_WIN32)
-            std::FILE* fp = _wfopen(t.wstring().c_str(), L"wb");
-#else
-            std::FILE* fp = std::fopen(t.c_str(), "wb");
-#endif
+            std::FILE* fp = std::fopen(t.string().c_str(), "wb");
             if (!fp) return false;
-            bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size() && std::fflush(fp) == 0;
-#if defined(_WIN32)
-            ok = ok && _commit(_fileno(fp)) == 0;
-#else
-            ok = ok && ::fsync(::fileno(fp)) == 0;
-#endif
+            const bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
             if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
         }
-#if defined(_WIN32)
-        if (!MoveFileExW(t.wstring().c_str(), m.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            std::error_code ec;
-            std::filesystem::remove(t, ec);
-            return false;
-        }
-        if (published) *published = true;
-        if (fail_after_rename) return false;
-#else
         std::error_code ec;
         std::filesystem::rename(t, m, ec);
         if (ec) { std::filesystem::remove(t, ec); return false; }
-        if (published) *published = true;
-        if (fail_after_rename) return false;
-        const std::filesystem::path pdir = m.parent_path();
-        const int dfd = ::open(pdir.empty() ? "." : pdir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd < 0) return false;
-        const int fs_rc = ::fsync(dfd);
-        const int fs_err = errno;
-        ::close(dfd);
-        if (fs_rc != 0 && fs_err != EINVAL) return false;
-#endif
         return true;
     }
     struct Rd {
@@ -1468,23 +1069,21 @@ private:
     };
     static bool get_ckpt(Rd& r, ConversationCheckpoint& c, uint64_t file_bytes) {
         const uint64_t n = r.pod<uint64_t>();
-        if (r.bad || n > file_bytes || n > (r.b.size() - r.at) / sizeof(int32_t)) return false;
+        if (r.bad || n > file_bytes || r.at + n * sizeof(int32_t) > r.b.size()) return false;
         c.ids.resize((size_t) n);
-        if (n) {
-            std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
-            r.at += (size_t) n * sizeof(int32_t);
-        }
+        std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
+        r.at += (size_t) n * sizeof(int32_t);
         const uint64_t m = r.pod<uint64_t>();
-        if (r.bad || m > (r.b.size() - r.at) / 16) return false;
+        if (r.bad || m > r.b.size()) return false;
         for (uint64_t i = 0; i < m; ++i) { ConversationImageKey k; k.start = r.pod<int64_t>(); k.hash = r.pod<uint64_t>(); c.imgs.push_back(k); }
         return !r.bad;
     }
-    /// Lists the entries a previous run left in the stable folder (mu_ held): a base session file (and any valid chained
-    /// segments, or layer-split stage files) whose index file reads back and whose identity is `id` is adopted, oldest use
-    /// (the index file's time) first.  A chain whose trailing segments are missing or damaged is adopted up to its last good
-    /// segment (or dropped if the base itself is damaged); everything else in the folder is deleted.
-    /// `peer`: `dir` is another replica's folder - nothing is written or deleted there, and each serial is prefixed with the
-    /// folder's number so two folders may hold the same serial.
+    /// Lists the entries a previous run left in the stable folder (mu_ held): a session file whose index file reads back, whose size
+    /// is the one written and whose identity is `id` is adopted, oldest use (the index file's time) first; everything else in the
+    /// folder - another identity, a half-written or orphaned file - is deleted.
+    /// Lists the entries `dir` holds (mu_ held): a session file whose index file reads back, whose size is the one written and
+    /// whose identity is `id` is adopted, oldest use (the index file's time) first.  `peer`: another replica's folder - nothing
+    /// is deleted there, and each serial is prefixed with the folder's number so two folders may hold the same serial.
     size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0,
                         const std::function<uint64_t(uint64_t)>* size = nullptr) {
         namespace fs = std::filesystem;
@@ -1493,83 +1092,30 @@ private:
         std::error_code ec;
         std::vector<fs::path> all;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
-        auto is_non_missing_ec = [](const std::error_code& e) {
-            return e && e != std::errc::no_such_file_or_directory && e != std::errc::not_a_directory;
-        };
-        auto same_kv_meta = [](const SessionKvMeta& a, const SessionKvMeta& b) {
-            return a.format == b.format && a.cells == b.cells && a.heads == b.heads &&
-                   a.head_dim == b.head_dim && a.page_size == b.page_size &&
-                   a.pooled_rows == b.pooled_rows && a.idx_dim == b.idx_dim && a.sizes == b.sizes;
-        };
-        auto same_ckpt_stub = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
-            return a.ids == b.ids && a.imgs == b.imgs;
-        };
-        std::vector<fs::path> kept_files;
+        std::vector<uint64_t> seen;
         for (const auto& p : all) {
             if (p.extension() != ".meta") continue;
             uint64_t serial = 0;
             std::error_code e2;
             const fs::path sess = fs::path(p).replace_extension(".session");
-            bool good = serial_of(p, serial);
-            bool preserve_files = false;
+            bool good = serial_of(p, serial) && fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
             Found f;
             if (good) {
-                const bool sess_reg = fs::is_regular_file(sess, e2);
-                if (is_non_missing_ec(e2)) { preserve_files = true; good = false; }
-                else good = sess_reg;
-            }
-            if (good) {
-                const bool meta_reg = fs::is_regular_file(p, e2);
-                if (is_non_missing_ec(e2)) { preserve_files = true; good = false; }
-                else good = meta_reg;
-            }
-            if (good) {
-                f.t = fs::last_write_time(p, e2);
-                if (e2) {
-                    if (is_non_missing_ec(e2)) preserve_files = true;
-                    good = false;
-                }
-            }
-            if (good) {
                 std::string b;
-                errno = 0;
-#if defined(_WIN32)
-                SetLastError(0);
-                std::FILE* fp = _wfopen(p.wstring().c_str(), L"rb");
-                const DWORD open_win_err = fp ? 0 : GetLastError();
-#else
-                std::FILE* fp = std::fopen(p.c_str(), "rb");
-#endif
-                if (fp) {
+                if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
                     char buf[65536];
                     size_t n;
                     while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
-                    const bool read_err = std::ferror(fp) != 0;
                     std::fclose(fp);
-                    if (read_err) { preserve_files = true; good = false; }
-                    else if (b.size() > (size_t(1) << 28)) good = false;
-                } else {
-                    const int open_errno = errno;
-#if defined(_WIN32)
-                    const bool missing = open_errno == ENOENT || open_win_err == ERROR_FILE_NOT_FOUND ||
-                                         open_win_err == ERROR_PATH_NOT_FOUND;
-#else
-                    const bool missing = open_errno == ENOENT || open_errno == ENOTDIR;
-#endif
-                    if (!missing) preserve_files = true;
-                    good = false;
-                }
+                } else good = false;
                 Rd r{b};
-                const bool is_v4 = b.size() >= 4 && b.compare(0, 4, "SPM4") == 0;
-                const bool is_v3 = b.size() >= 4 && b.compare(0, 4, "SPM3") == 0;
 #ifdef STRATA_WITH_LOOP
                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
-                const bool is_legacy = is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0);
+                good = good && (is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
 #else
-                const bool is_legacy = b.size() >= 4 && b.compare(0, 4, "SPM1") == 0;
+                good = good && b.compare(0, 4, "SPM1") == 0;
 #endif
-                good = good && (is_v4 || is_v3 || is_legacy);
-                if (good && is_legacy) {
+                if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
                     f.e.cvec = r.pod<uint8_t>() != 0;
@@ -1577,396 +1123,30 @@ private:
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
                     f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && model == id.model && config == id.config && get_ckpt(r, f.e.live, f.e.bytes);
+                    good = !r.bad && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
+                           get_ckpt(r, f.e.live, f.e.bytes);
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
-                    if (good && r.at + sizeof(uint64_t) == b.size()) f.e.stages = r.pod<uint64_t>();
-                    good = good && !r.bad && r.at == b.size() && f.e.stages <= kMaxStages;
-                    uint64_t on_disk = 0;
-                    if (good) {
-                        on_disk = fs::file_size(sess, e2);
-                        if (is_non_missing_ec(e2)) { preserve_files = true; good = false; }
-                        else good = !e2;
-                    }
-                    f.e.base_bytes = on_disk;
-                    for (uint64_t k = 0; good && k < f.e.stages; ++k) {
-                        const fs::path sf = stage_file(sess, (size_t) k);
-                        const bool reg = fs::is_regular_file(sf, e2);
-                        if (is_non_missing_ec(e2)) { preserve_files = true; good = false; break; }
-                        good = reg;
-                        if (good) {
-                            const uint64_t ssz = fs::file_size(sf, e2);
-                            if (is_non_missing_ec(e2)) { preserve_files = true; good = false; break; }
-                            good = !e2;
-                            if (good) { f.e.stage_bytes.push_back(ssz); on_disk += ssz; }
-                        }
-                    }
-                    good = good && on_disk == f.e.bytes;
-                    if (good) {
-                        f.e.serial = serial;
-                        f.e.file = sess;
-                        f.e.last_write_bytes = f.e.bytes;
-                        f.e.id = id;
-                    }
-                } else if (good && (is_v4 || is_v3)) {
-                    r.at = 4;
-                    const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
-                    f.e.cvec = r.pod<uint8_t>() != 0;
-                    const uint64_t lk = r.pod<uint64_t>();
-#ifdef STRATA_WITH_LOOP
-                    f.e.loop_key = lk;
-#else
-                    (void) lk;
-#endif
-                    for (auto& g : f.e.geometry) g = r.pod<int64_t>();
-                    f.e.layer_lo = r.pod<int64_t>();
-                    f.e.layer_hi = r.pod<int64_t>();
-                    f.e.base_bytes = r.pod<uint64_t>();
-                    f.e.base_hash = r.pod<uint64_t>();
-                    f.e.stages = r.pod<uint64_t>();
-                    good = !r.bad && model == id.model && config == id.config && f.e.stages <= kMaxStages;
-                    for (uint64_t k = 0; good && k < f.e.stages; ++k) {
-                        f.e.stage_bytes.push_back(r.pod<uint64_t>());
-                        good = !r.bad;
-                    }
-                    const uint64_t nseg = good ? r.pod<uint64_t>() : 0;
-                    good = good && !r.bad && nseg <= kMaxChainSegments && (f.e.stages == 0 || nseg == 0);
-                    std::vector<uint64_t> meta_seg_bytes, meta_seg_hashes;
-                    for (uint64_t j = 0; good && j < nseg; ++j) {
-                        const uint32_t seq = r.pod<uint32_t>();
-                        const uint64_t sb = r.pod<uint64_t>();
-                        const uint64_t sh = r.pod<uint64_t>();
-                        good = !r.bad && seq == (uint32_t) (j + 1);
-                        meta_seg_bytes.push_back(sb);
-                        meta_seg_hashes.push_back(sh);
-                    }
-                    uint64_t total_expected = f.e.base_bytes;
-                    for (uint64_t sb : f.e.stage_bytes) {
-                        if (sb > UINT64_MAX - total_expected) { good = false; break; }
-                        total_expected += sb;
-                    }
-                    for (uint64_t sb : meta_seg_bytes) {
-                        if (sb > UINT64_MAX - total_expected) { good = false; break; }
-                        total_expected += sb;
-                    }
-                    good = good && get_ckpt(r, f.e.live, total_expected);
-                    const uint64_t nc = good ? r.pod<uint64_t>() : 0;
-                    bool all_cmeta = is_v4;
-                    std::vector<SessionCheckpointMeta> parsed_cmeta;
-                    for (uint64_t i = 0; good && i < nc; ++i) {
-                        ConversationCheckpoint c;
-                        good = get_ckpt(r, c, total_expected);
-                        if (good && is_v4) {
-                            const uint8_t has_m = r.pod<uint8_t>();
-                            good = !r.bad && (has_m == 0 || has_m == 1);
-                            if (good && has_m == 1) {
-                                SessionCheckpointMeta cm;
-                                cm.is_ref = false;
-                                cm.source_seq = r.pod<uint32_t>();
-                                cm.source_index = r.pod<uint32_t>();
-                                cm.token_count = c.ids.size();
-                                cm.content_hash = r.pod<uint64_t>();
-                                cm.state_bytes = r.pod<uint64_t>();
-                                good = !r.bad && cm.source_seq <= nseg;
-                                if (good) parsed_cmeta.push_back(cm);
-                            } else {
-                                all_cmeta = false;
-                            }
-                        }
-                        if (good) f.e.checkpoints.push_back(std::move(c));
-                    }
-                    if (good && all_cmeta && parsed_cmeta.size() == f.e.checkpoints.size())
-                        f.e.checkpoint_meta = std::move(parsed_cmeta);
-                    const uint64_t nkv = good ? r.pod<uint64_t>() : 0;
-                    good = good && !r.bad && nkv <= (r.b.size() - r.at) / (12 * 8);
-                    for (uint64_t L = 0; good && L < nkv; ++L) {
-                        SessionKvMeta m;
-                        const int64_t fmt = r.pod<int64_t>();
-                        if (fmt < INT32_MIN || fmt > INT32_MAX) { good = false; break; }
-                        m.format = (int) fmt;
-                        m.cells = r.pod<int64_t>(); m.heads = r.pod<int64_t>(); m.head_dim = r.pod<int64_t>();
-                        m.page_size = r.pod<int64_t>(); m.pooled_rows = r.pod<int64_t>(); m.idx_dim = r.pod<int64_t>();
-                        for (auto& s : m.sizes) s = r.pod<uint64_t>();
-                        good = !r.bad;
-                        f.e.kv.push_back(m);
-                    }
-                    good = good && !r.bad && r.at == b.size();
-                    if (good) {
-                        SessionFileSummary base_peek;
-                        SessionStatus bst;
-                        std::string ierr;
-                        const bool bok = session_file_inspect(utf8_path(sess), id, base_peek, ierr,
-                                                              /*verify_payload=*/false, {}, &bst);
-                        if (!bok) {
-                            good = false;
-                            if (!bst.not_found && bst.error != SessionError::invalid) preserve_files = true;
-                        } else {
-                            good = base_peek.file_bytes == f.e.base_bytes && base_peek.payload_hash == f.e.base_hash;
-                        }
-                    }
-                    if (good && f.e.stages > 0) {
-                        // Layer split entry: every stage file must exist with its recorded size.
-                        uint64_t sum = f.e.base_bytes;
-                        for (uint64_t k = 0; good && k < f.e.stages; ++k) {
-                            const fs::path sf = stage_file(sess, (size_t) k);
-                            const bool reg = fs::is_regular_file(sf, e2);
-                            if (is_non_missing_ec(e2)) { preserve_files = true; good = false; break; }
-                            good = reg;
-                            if (good) {
-                                const uint64_t ssz = fs::file_size(sf, e2);
-                                if (is_non_missing_ec(e2)) { preserve_files = true; good = false; break; }
-                                good = !e2 && ssz == f.e.stage_bytes[(size_t) k];
-                                if (good) sum += ssz;
-                            }
-                        }
-                        if (good) {
-                            f.e.serial = serial;
-                            f.e.file = sess;
-                            f.e.id = id;
-                            f.e.bytes = sum;
-                            f.e.tail_hash = f.e.base_hash;
-                            f.e.last_write_bytes = sum;
-                        }
-                    } else if (good) {
-                        f.e.serial = serial;
-                        f.e.file = sess;
-                        f.e.id = id;
-                        f.e.bytes = f.e.base_bytes;
-                        f.e.tail_hash = f.e.base_hash;
-                        f.e.last_write_bytes = f.e.base_bytes;
-                        uint64_t prev_hash = f.e.base_hash;
-                        size_t good_segs = 0;
-                        std::vector<SessionFileSummary> seg_sums;
-                        seg_sums.reserve((size_t) nseg);
-                        for (size_t j = 0; j < (size_t) nseg; ++j) {
-                            const fs::path sp = SpillNamespace::seg_for(sess, (uint32_t) (j + 1));
-                            SessionFileSummary ssum;
-                            SessionStatus sst;
-                            std::string serr;
-                            bool sok = session_segment_inspect(utf8_path(sp), id, prev_hash, (uint32_t) (j + 1),
-                                                               ssum, serr, {}, &sst);
-                            if (!sok) {
-                                if (!sst.not_found && sst.error != SessionError::invalid) {
-                                    good = false;
-                                    preserve_files = true;
-                                }
-                                break;
-                            }
-                            sok = ssum.file_bytes == meta_seg_bytes[j] && ssum.payload_hash == meta_seg_hashes[j];
-                            // Validate cross-segment checkpoint refs (source_seq in 1..j).
-                            for (size_t k = 0; sok && k < ssum.checkpoint_meta.size(); ++k) {
-                                auto& cm = ssum.checkpoint_meta[k];
-                                if (!cm.is_ref) continue;
-                                if (cm.source_seq > j) { sok = false; break; }
-                                if (cm.source_seq >= 1) {
-                                    const auto& src_list = seg_sums[(size_t) (cm.source_seq - 1)].checkpoint_meta;
-                                    if (cm.source_index >= src_list.size() || src_list[cm.source_index].is_ref ||
-                                        src_list[cm.source_index].token_count != cm.token_count ||
-                                        src_list[cm.source_index].content_hash != cm.content_hash) {
-                                        sok = false;
-                                        break;
-                                    }
-                                    cm.state_bytes = src_list[cm.source_index].state_bytes;
-                                }
-                            }
-                            if (sok && j == 0) {
-                                sok = ssum.geometry == f.e.geometry && ssum.layer_lo == f.e.layer_lo &&
-                                      ssum.layer_hi == f.e.layer_hi && ssum.cvec == f.e.cvec &&
-#ifdef STRATA_WITH_LOOP
-                                      ssum.loop_key == f.e.loop_key &&
-#endif
-                                      ssum.base_tokens < ssum.live.ids.size() &&
-                                      ssum.live.ids.size() <= f.e.live.ids.size() &&
-                                      ssum.kv.size() == f.e.kv.size();
-                                for (size_t L = 0; sok && L < ssum.kv.size(); ++L) {
-                                    const auto& a = ssum.kv[L];
-                                    const auto& bm = f.e.kv[L];
-                                    if (a.format != bm.format || a.heads != bm.heads || a.head_dim != bm.head_dim ||
-                                        a.page_size != bm.page_size || a.idx_dim != bm.idx_dim ||
-                                        a.cells > bm.cells || a.pooled_rows > bm.pooled_rows) {
-                                        sok = false;
-                                        break;
-                                    }
-                                    for (size_t q = 0; q < 5; ++q)
-                                        if (a.sizes[q] > bm.sizes[q]) { sok = false; break; }
-                                }
-                            } else if (sok && j > 0) {
-                                sok = session_summary_continues(seg_sums.back(), ssum, serr);
-                            }
-                            if (sok && j + 1 == (size_t) nseg) {
-                                sok = same_ckpt_stub(ssum.live, f.e.live) &&
-                                      ssum.checkpoint_meta.size() == f.e.checkpoints.size() &&
-                                      ssum.kv.size() == f.e.kv.size();
-                                const bool have_cmeta = f.e.checkpoint_meta.size() == f.e.checkpoints.size();
-                                for (size_t i = 0; sok && i < ssum.checkpoint_meta.size(); ++i) {
-                                    const auto& cm = ssum.checkpoint_meta[i];
-                                    if (cm.is_ref) {
-                                        sok = have_cmeta &&
-                                              f.e.checkpoint_meta[i].source_seq == cm.source_seq &&
-                                              f.e.checkpoint_meta[i].source_index == cm.source_index &&
-                                              f.e.checkpoint_meta[i].content_hash == cm.content_hash &&
-                                              f.e.checkpoints[i].ids.size() == cm.token_count;
-                                    } else {
-                                        sok = same_ckpt_stub(ssum.checkpoints[i], f.e.checkpoints[i]) &&
-                                              (!have_cmeta || (f.e.checkpoint_meta[i].source_seq == cm.source_seq &&
-                                                               f.e.checkpoint_meta[i].source_index == cm.source_index &&
-                                                               f.e.checkpoint_meta[i].content_hash == cm.content_hash));
-                                    }
-                                }
-                                for (size_t L = 0; sok && L < ssum.kv.size(); ++L)
-                                    sok = same_kv_meta(ssum.kv[L], f.e.kv[L]);
-                            }
-                            if (!sok) break;
-                            f.e.segments.push_back(sp);
-                            f.e.segment_bytes.push_back(meta_seg_bytes[j]);
-                            f.e.segment_hashes.push_back(meta_seg_hashes[j]);
-                            f.e.bytes += meta_seg_bytes[j];
-                            f.e.tail_hash = meta_seg_hashes[j];
-                            f.e.last_write_bytes = meta_seg_bytes[j];
-                            prev_hash = meta_seg_hashes[j];
-                            seg_sums.push_back(std::move(ssum));
-                            ++good_segs;
-                        }
-                        if (good && good_segs == (size_t) nseg && nseg > 0 && f.e.checkpoint_meta.empty()) {
-                            // Legacy SPM3 with Part-2 v1 segments (all checkpoints inline in last segment): populate checkpoint_meta.
-                            f.e.checkpoint_meta = seg_sums.back().checkpoint_meta;
-                            for (auto& cm : f.e.checkpoint_meta) cm.is_ref = false;
-                        }
-                        if (good && good_segs < (size_t) nseg) {
-                            bool have_base_full = false;
-                            SessionFileSummary base_full;
-                            auto load_base_full = [&]() -> bool {
-                                if (have_base_full) return true;
-                                SessionStatus bst;
-                                std::string berr;
-                                const bool bok = session_file_inspect(utf8_path(sess), id, base_full, berr,
-                                                                      /*verify_payload=*/true, {}, &bst);
-                                if (!bok) {
-                                    good = false;
-                                    if (!bst.not_found && bst.error != SessionError::invalid) preserve_files = true;
-                                    return false;
-                                }
-                                if (base_full.payload_hash != f.e.base_hash) { good = false; return false; }
-                                have_base_full = true;
-                                return true;
-                            };
-                            while (good && good_segs > 0) {
-                                const auto& last = seg_sums[good_segs - 1];
-                                std::vector<ConversationCheckpoint> resolved_ckpts(last.checkpoint_meta.size());
-                                std::vector<SessionCheckpointMeta> resolved_meta = last.checkpoint_meta;
-                                bool refs_ok = true;
-                                for (size_t k = 0; refs_ok && k < last.checkpoint_meta.size(); ++k) {
-                                    const auto& cm = last.checkpoint_meta[k];
-                                    if (!cm.is_ref) {
-                                        resolved_ckpts[k] = last.checkpoints[k];
-                                        resolved_meta[k].is_ref = false;
-                                    } else if (cm.source_seq == 0) {
-                                        if (!load_base_full()) { refs_ok = false; break; }
-                                        if (cm.source_index >= base_full.checkpoint_meta.size() ||
-                                            base_full.checkpoint_meta[cm.source_index].token_count != cm.token_count ||
-                                            base_full.checkpoint_meta[cm.source_index].content_hash != cm.content_hash) {
-                                            refs_ok = false;
-                                            break;
-                                        }
-                                        resolved_ckpts[k] = base_full.checkpoints[cm.source_index];
-                                        resolved_meta[k].is_ref = false;
-                                        resolved_meta[k].state_bytes = base_full.checkpoint_meta[cm.source_index].state_bytes;
-                                    } else {
-                                        const auto& src = seg_sums[(size_t) (cm.source_seq - 1)];
-                                        resolved_ckpts[k] = src.checkpoints[cm.source_index];
-                                        resolved_meta[k].is_ref = false;
-                                        resolved_meta[k].state_bytes = src.checkpoint_meta[cm.source_index].state_bytes;
-                                    }
-                                }
-                                if (!good) break;
-                                if (refs_ok) {
-                                    f.e.live = last.live;
-                                    f.e.checkpoints = std::move(resolved_ckpts);
-                                    f.e.checkpoint_meta = std::move(resolved_meta);
-                                    f.e.kv = last.kv;
-                                    f.e.geometry = last.geometry;
-                                    f.e.layer_lo = last.layer_lo;
-                                    f.e.layer_hi = last.layer_hi;
-                                    f.e.cvec = last.cvec;
-#ifdef STRATA_WITH_LOOP
-                                    f.e.loop_key = last.loop_key;
-#endif
-                                    break;
-                                }
-                                // Last segment's base checkpoint reference did not match base: roll back one segment.
-                                --good_segs;
-                                f.e.bytes -= f.e.segment_bytes.back();
-                                f.e.segments.pop_back();
-                                f.e.segment_bytes.pop_back();
-                                f.e.segment_hashes.pop_back();
-                                f.e.tail_hash = good_segs == 0 ? f.e.base_hash : f.e.segment_hashes.back();
-                                f.e.last_write_bytes = good_segs == 0 ? f.e.base_bytes : f.e.segment_bytes.back();
-                            }
-                            if (good && good_segs == 0) {
-                                if (load_base_full()) {
-                                    f.e.live = std::move(base_full.live);
-                                    f.e.checkpoints = std::move(base_full.checkpoints);
-                                    f.e.checkpoint_meta = std::move(base_full.checkpoint_meta);
-                                    f.e.kv = std::move(base_full.kv);
-                                    f.e.geometry = base_full.geometry;
-                                    f.e.layer_lo = base_full.layer_lo;
-                                    f.e.layer_hi = base_full.layer_hi;
-                                    f.e.cvec = base_full.cvec;
-#ifdef STRATA_WITH_LOOP
-                                    f.e.loop_key = base_full.loop_key;
-#endif
-                                }
-                            }
-                            if (good && !peer && !meta_write(sess, f.e, id)) {
-                                good = false;
-                                preserve_files = true;
-                            }
-                        }
-                    }
+                    good = good && !r.bad;
                 }
+                if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
-            if (good) {
-                kept_files.push_back(p);
-                kept_files.push_back(sess);
-                for (uint64_t k = 0; k < f.e.stages; ++k) kept_files.push_back(stage_file(sess, (size_t) k));
-                for (const auto& sp : f.e.segments) kept_files.push_back(sp);
-                found.push_back(std::move(f));
-            } else if (preserve_files) {
-                kept_files.push_back(p);
-                kept_files.push_back(sess);
-                const std::string stem = utf8_path(p.stem());
-                const std::string seg_prefix = stem + ".seg";
-                const std::string stage_prefix = stem + "-s";
-                for (const auto& q : all) {
-                    const std::string fn = utf8_path(q.filename());
-                    if ((fn.size() > seg_prefix.size() && fn.compare(0, seg_prefix.size(), seg_prefix) == 0) ||
-                        (fn.size() > stage_prefix.size() && fn.compare(0, stage_prefix.size(), stage_prefix) == 0 &&
-                         q.extension() == ".session"))
-                        kept_files.push_back(q);
-                }
-            } else if (!peer) {
-                fs::remove(p, e2);
-                fs::remove(sess, e2);
-            }
+            if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
+            else if (!peer) { fs::remove(p, e2); fs::remove(sess, e2); }
         }
-        if (!peer) for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session/.seg without index, damaged tail, leftover temp)
-            if (p.filename() == ".lock") continue;
-            if (std::find(kept_files.begin(), kept_files.end(), p) == kept_files.end()) {
-                std::error_code e2;
-                fs::remove_all(p, e2);
+        if (!peer) {
+            for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
+                if (p.filename() == ".lock") continue;
+                uint64_t serial = 0;
+                const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
+                                    std::find(seen.begin(), seen.end(), serial) != seen.end();
+                if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
             }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
             f.e.serial = prefix | f.e.serial;
-            if (const size_t at = peer ? index_locked(f.e.serial) : SIZE_MAX; at != SIZE_MAX) {   // (listed by an earlier look)
-                if (entries_[at].bytes != f.e.bytes) {   // its replica has grown or rewritten the chain since
-                    f.e.peer = true;
-                    f.e.used = entries_[at].used;
-                    entries_[at] = std::move(f.e);
-                }
-                continue;
-            }
+            if (peer && index_locked(f.e.serial) != SIZE_MAX) continue;   // (listed by an earlier look)
             f.e.peer = peer;
             f.e.used = ++tick_;
             if (!peer) {
@@ -1986,65 +1166,15 @@ private:
         }
         return entries_.size();
     }
-    bool is_appending_locked(const std::filesystem::path& base) const {
-        return std::find(appending_bases_.begin(), appending_bases_.end(), base) != appending_bases_.end();
-    }
-    void clear_appending_locked(const std::filesystem::path& base) {
-        const auto it = std::find(appending_bases_.begin(), appending_bases_.end(), base);
-        if (it != appending_bases_.end()) appending_bases_.erase(it);
-    }
-    struct ReaderPin {
-        std::filesystem::path base_file;
-        size_t readers = 0;
-        std::vector<std::filesystem::path> deferred_remove;
-    };
-    void pin_reader_locked(const std::filesystem::path& base) {
-        for (auto& p : reader_pins_)
-            if (p.base_file == base) { ++p.readers; return; }
-        reader_pins_.push_back(ReaderPin{base, 1, {}});
-    }
-    void unpin_reader(const std::filesystem::path& base) {
-        std::vector<std::filesystem::path> to_remove;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (size_t i = 0; i < reader_pins_.size(); ++i) {
-                if (reader_pins_[i].base_file != base) continue;
-                if (--reader_pins_[i].readers == 0) {
-                    to_remove = std::move(reader_pins_[i].deferred_remove);
-                    reader_pins_.erase(reader_pins_.begin() + (std::ptrdiff_t) i);
-                }
-                break;
-            }
-        }
-        std::error_code ec;
-        for (const auto& p : to_remove) std::filesystem::remove(p, ec);
-    }
-    bool has_deferred_remove_locked(const std::filesystem::path& base) const {
-        for (const auto& p : reader_pins_)
-            if (p.base_file == base && !p.deferred_remove.empty()) return true;
-        return false;
-    }
-    void remove_or_defer_locked(const std::filesystem::path& base, const std::filesystem::path& path) {
-        for (auto& p : reader_pins_) {
-            if (p.base_file == base && p.readers > 0) {
-                p.deferred_remove.push_back(path);
-                return;
-            }
-        }
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-    }
     void drop_locked(size_t i) {
-        const Entry& e = entries_.at(i);
-        if (e.peer) {   // another replica's file: only forgotten here, never deleted
+        if (entries_.at(i).peer) {   // another replica's file: only forgotten here, never deleted
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             return;
         }
-        remove_or_defer_locked(e.file, meta_path(e.file));
-        for (const auto& s : e.segments) remove_or_defer_locked(e.file, s);
-        for (uint64_t k = 0; k < e.stages; ++k) remove_or_defer_locked(e.file, stage_file(e.file, (size_t) k));
-        remove_or_defer_locked(e.file, e.file);
-        budget_.drop(e.bytes);
+        std::error_code ec;
+        std::filesystem::remove(meta_path(entries_.at(i).file), ec);
+        std::filesystem::remove(entries_.at(i).file, ec);
+        budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
@@ -2062,11 +1192,10 @@ private:
     std::chrono::steady_clock::time_point last_peer_scan_{};
     SpillBudget budget_;
     std::vector<Entry> entries_;
-    std::vector<std::filesystem::path> appending_bases_;
-    std::vector<ReaderPin> reader_pins_;
     uint64_t next_serial_ = 1, tick_ = 0;
-    uint64_t pinned_ = 0;   // pin(): the entry a write neither evicts, drops as superseded, nor appends onto in place (0: none)
-    bool meta_post_rename_fail_ = false;
+#if defined(STRATA_Q4_LITE)
+    uint64_t guarded_ = 0;   // entry protected while restore makes room to read it back
+#endif
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
@@ -2095,10 +1224,10 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 }
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.
-/// At most one image is written at a time and one waits behind it (push() blocks past that): what the writer holds in RAM is at
-/// most two images over the RAM tier's budget, and the physical-RAM gate sees it (it is still allocated).  A written image is not
-/// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
-/// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
+/// At most one image is being written and one is queued.  push() waits for queue space.  Completed images (including
+/// failed writes) also stay in RAM until the caller collects them with take_done(), even after wait_idle().  Count all
+/// three groups with for_each_held() when sizing memory.  The caller owns the cache's allocators and frees or reuses the
+/// returned images.  `write` runs on the writer thread and returns the SSD serial (0: failed).
 template <class Item>
 class BackgroundWriter {
 public:
@@ -2203,6 +1332,44 @@ private:
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
+
+#if defined(STRATA_Q4_LITE)
+/// What the idle and stop writers of a persistent tier did, by conversation state (`key`: the same tokens, pictures and
+/// adapters), so one pass over the parked conversations writes each at most once.  An entry gone from the tier was pushed out
+/// for room (a read leaves it there): writing it again would push out the next one, without end when the tier is smaller than
+/// the parked set.  So it is not written again until the conversation changes.  `rewrite`: except the live conversation, whose
+/// entry the pass itself never pushes out (put's `keep`).  The serve loop's thread only.
+class SpillWriteGuard {
+public:
+    explicit SpillWriteGuard(std::function<bool(uint64_t serial)> on_tier) : on_tier_(std::move(on_tier)) {}
+    uint64_t held(uint64_t key, bool rewrite = false) {
+        const auto it = done_.find(key);
+        if (it == done_.end()) return 0;
+        if (on_tier_(it->second)) return it->second;
+        done_.erase(it);
+        if (!rewrite) skip_[key] = kForGood;
+        return 0;
+    }
+    bool skip(uint64_t key, bool rewrite = false) {
+        if (held(key, rewrite) != 0) return true;
+        const auto it = skip_.find(key);
+        return it != skip_.end() && (it->second == kForGood || it->second == period_);
+    }
+    void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
+    void refused(uint64_t key, SessionError why) {
+        skip_[key] = why == SessionError::storage || why == SessionError::io ? period_ : kForGood;
+    }
+    void next_period() { ++period_; }
+    void clear() { done_.clear(); skip_.clear(); }
+
+private:
+    static constexpr uint64_t kForGood = UINT64_MAX;
+    std::function<bool(uint64_t)> on_tier_;
+    std::unordered_map<uint64_t, uint64_t> done_;
+    std::unordered_map<uint64_t, uint64_t> skip_;
+    uint64_t period_ = 0;
+};
+#endif
 
 /// The SSD tier's start (generate.cpp and its test): the cap from `avail` free bytes (spill_start_cap), off under kSpillMinCap.
 /// A persistent tier counts its own retained files as free space (they are disk it already has): the minimum is checked
