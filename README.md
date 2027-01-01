@@ -13,7 +13,20 @@ This fork of [Strata](https://github.com/Niko1221/Strata) runs agentionai's Gyro
 
 With the drafter, JSON is the fastest because it is the easiest to guess. Long prompts read at about 4,060 tokens/s on the two 2080 Tis and 3,870 on the laptop.
 
-The fork is experimental, NVIDIA only, and based on Strata 0.2.44 (commit 464a7bde8). It runs Qwen3.8-Flash-Next and Qwen4 35B too, see [Qwen models](#qwen-models). For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
+The fork is experimental, NVIDIA only, and rebased on **Strata 0.2.48 (engine 0.1.100)**. It runs Qwen3.8-Flash-Next and Qwen4 35B too, see [Qwen models](#qwen-models). For the normal Strata app with its installer and other models, go to [Niko1221/Strata](https://github.com/Niko1221/Strata).
+
+### Single-GPU, single-chat speed (v0.2.48 vs the previous 0.2.44 fork build)
+
+Measured with `--parallel 1`, DFlash2 drafting, `--kv kvarn65`, `--kv-idx q8`, `--kv-resident 32768`, `--ctx 262144` on one RTX 4080 Super 16 GB (warm runs, 128 generated tokens):
+
+| Prompt | Metric | 0.1.96 | 0.1.100 | Gain |
+|---:|---|---:|---:|---:|
+| 512 tokens | Prompt reading (pp tok/s) | 927.88 | 1252.24 | +35% |
+| 512 tokens | Generation (tg tok/s) | 81.47 | 100.26 | +23% |
+| 4096 tokens | Prompt reading (pp tok/s) | 2641.26 | 3385.37 | +28% |
+| 4096 tokens | Generation (tg tok/s) | 87.49 | 100.21 | +15% |
+
+The upstream 0.2.48 additions also include automatic 2-GPU Tensor Parallelism, continuous text batching (`--parallel 2..4`) for NemoChonk, faster 512K-1M long-context prefill, and general stability fixes; single-GPU single-chat keeps the KVarN, DFlash2, shared-head and thinking-guard features of this fork.
 
 ## What this fork adds
 
@@ -40,7 +53,7 @@ The fork is experimental, NVIDIA only, and based on Strata 0.2.44 (commit 464a7b
 
 You build it yourself, with CMake 3.24, Ninja, a C++ compiler and the CUDA Toolkit. Set `75` for RTX 20 cards, `86` for RTX 30, `89` for RTX 40.
 
-    git clone --depth 1 https://github.com/grogroningem-code/Strata.git
+    git clone --depth 1 https://github.com/ErfanSH78/Strata.git
     cd Strata
     cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
     ninja -C build strata-nemochonk nc_unit_test
