@@ -53,7 +53,7 @@ The upstream 0.2.48 additions also include automatic 2-GPU Tensor Parallelism, c
 
 You build it yourself, with CMake 3.24, Ninja, a C++ compiler and the CUDA Toolkit. Set `75` for RTX 20 cards, `86` for RTX 30, `89` for RTX 40.
 
-    git clone --depth 1 https://github.com/ErfanSH78/Strata.git
+    git clone --depth 1 https://github.com/ErfanSH78/nemochonk-gyro.git
     cd Strata
     cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
     ninja -C build strata-nemochonk nc_unit_test
